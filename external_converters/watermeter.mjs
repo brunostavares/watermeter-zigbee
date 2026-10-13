@@ -29,6 +29,24 @@ const fzLocal = {
             return result;
         },
     },
+    battery: {
+        cluster: 'genPowerCfg',
+        type: ['attributeReport', 'readResponse'],
+        convert: (model, msg, publish, options, meta) => {
+            const result = {};
+
+            if (msg.data.batteryPercentageRemaining !== undefined) {
+                result.battery = msg.data.batteryPercentageRemaining;
+                result.battery_low = msg.data.batteryPercentageRemaining < 10;
+            }
+
+            if (msg.data.batteryVoltage !== undefined) {
+                result.voltage = msg.data.batteryVoltage * 100; // em mV
+            }
+
+            return result;
+        },
+    },
 };
 
 export default {
@@ -36,7 +54,7 @@ export default {
     model: 'WaterMeter',
     vendor: 'TavaresLAB',
     description: 'WaterMeter criado em ESP32C6 com detecção por sensor CNY70',
-    fromZigbee: [fzLocal.water_metering],
+    fromZigbee: [fzLocal.water_metering, fzLocal.battery],
     toZigbee: [],
     exposes: [
         presets.numeric('water_consumed', access.STATE)
@@ -48,13 +66,48 @@ export default {
         presets.numeric('hours_in_operation', access.STATE)
             .withUnit('h')
             .withDescription('Horas em operação'),
+        presets.battery(),
+        presets.battery_low(),
+        presets.battery_voltage(),
     ],
 
     configure: async (device, coordinatorEndpoint) => {
         const endpoint = device.getEndpoint(1);
         console.log('Iniciando configure');
         if (!endpoint) return;
-        await reporting.bind(endpoint, coordinatorEndpoint, ['seMetering']);
+        await reporting.bind(endpoint, coordinatorEndpoint, ['seMetering', 'genPowerCfg']);
+        await reporting.currentSummDelivered(endpoint, {
+            min: 10,     // Tempo mínimo em segundos entre relatórios
+            max: 3600,   // Tempo máximo em segundos
+            change: 1    // Variação mínima para disparar antes do tempo máximo
+        });
+        await endpoint.configureReporting('seMetering', [{
+            attribute: 'hoursInOperation', // Ou usando o objeto explicitamente: { ID: 0x0202, type: 0x21 }
+            minimumReportInterval: 10,
+            maximumReportInterval: 3600,
+            reportableChange: 1
+        }]);
+        try {
+            await endpoint.configureReporting('genPowerCfg', [{
+            attribute: 'batteryPercentageRemaining',
+            minimumReportInterval: 10,
+            maximumReportInterval: 3600,
+            reportableChange: 1, // 1% de variação
+        }]);
+            } catch (e) {
+            console.log('Reporting de porcentagem de bateria não suportado ou falhou:', e.message);
+        }
+        try {
+            await endpoint.configureReporting('genPowerCfg', [{
+            attribute: 'batteryVoltage',
+            minimumReportInterval: 10,
+            maximumReportInterval: 3600,
+            reportableChange: 1, // 1% de variação
+        }]);
+            } catch (e) {
+            console.log('Reporting de Volts da bateria não suportado ou falhou:', e.message);
+        }
+
         try {
             await reporting.readMeteringMultiplierDivisor(endpoint);
         } catch (e) {
