@@ -18,6 +18,8 @@
 #include "driver/rtc_io.h"
 #endif
 
+#include "esp_rom_sys.h"
+
 #include "alarm_timer.h"
 
 #include "esp_zigbee.h"
@@ -52,10 +54,10 @@ static led_strip_handle_t led_strip = NULL;
 #define ESP_MANUFACTURER_NAME   "TavaresLAB"
 #define ESP_MODEL_IDENTIFIER    "WaterMeter"
 
-#define CNY70_LED_GPIO          GPIO_NUM_6
+#define CNY70_LED_GPIO          GPIO_NUM_1
 #define ADC_UNIT_USED           ADC_UNIT_1
-#define CNY70_ADC_CHANNEL       ADC_CHANNEL_4  // GPIO4
-#define BATTERY_ADC_CHANNEL     ADC_CHANNEL_0  // GPIO0
+#define CNY70_ADC_CHANNEL       ADC_CHANNEL_0  // GPIO0
+#define BATTERY_ADC_CHANNEL     ADC_CHANNEL_2  // GPIO2
 
 // Limites do CNY70 (Histerese)
 #define ADC_TRUE_LIMIT          300
@@ -63,7 +65,7 @@ static led_strip_handle_t led_strip = NULL;
 
 // Intervalo de amostragem (10 segundos) e estabilização do LED IR
 #define LEITURA_INTERVALO_MS    10000
-#define LED_ESTABILIZACAO_MS    20
+#define LED_ESTABILIZACAO_US    500
 #define INTERVALO_HEATBEAT      360 // O adc task roda a cada 10 segundos, o dispositivo vai enviar dados repedidos depois de 3600 seg
 #define INTERVALO_RECONNECT     780 // Quantidades de ticks do ADC (10 seg) sem receber ZCL Response para reiniciar ESP ***780 = 2h10min (no mínimo perdeu 2 heatbeats)
 // Incremento por volta detectada (10 Litros)
@@ -77,6 +79,9 @@ static led_strip_handle_t led_strip = NULL;
 
 #define BATTERY_100_PERCENT     1900
 #define BATTERY_0_PERCENT       1500
+
+#define RF_SWITCH_ENABLE_GPIO   GPIO_NUM_3
+#define RF_ANT_SELECT_GPIO      GPIO_NUM_14
 
 static adc_oneshot_unit_handle_t adc_handle;
 
@@ -102,6 +107,27 @@ static const char *TAG = "LIGHT_SLEEP_END_DEVICE";
 // HoursInOperation (atributo 0x0202 do Metering)
 static uint32_t seconds_in_operation = 0;   // usamos uint32_t por praticidade
 static volatile uint32_t hours_in_operation = 0;   // usamos uint32_t por praticidade
+
+
+// configura antena exterma
+static void rf_antenna_external_init(void)
+{
+    gpio_config_t io = {
+        .pin_bit_mask = (1ULL << RF_SWITCH_ENABLE_GPIO) | (1ULL << RF_ANT_SELECT_GPIO),
+        .mode = GPIO_MODE_OUTPUT,
+        .pull_up_en = GPIO_PULLUP_DISABLE,
+        .pull_down_en = GPIO_PULLDOWN_DISABLE,
+        .intr_type = GPIO_INTR_DISABLE,
+    };
+    ESP_ERROR_CHECK(gpio_config(&io));
+
+    gpio_set_level(RF_SWITCH_ENABLE_GPIO, 0);  // habilita a chave de RF
+    gpio_set_level(RF_ANT_SELECT_GPIO, 1);     // 1 = antena externa, 0 = interna
+
+    // Mantém os níveis durante o light sleep
+    gpio_hold_en(RF_SWITCH_ENABLE_GPIO);
+    gpio_hold_en(RF_ANT_SELECT_GPIO);
+}
 
 
 // --------------------------- LED ------------------------------------
@@ -361,7 +387,8 @@ static void adc_task(void *pvParameters)
         //esp_pm_dump_locks(stdout);
 
         // 2. Aguarda estabilizar a emissão (20ms)
-        vTaskDelay(pdMS_TO_TICKS(LED_ESTABILIZACAO_MS));
+        esp_rom_delay_us(LED_ESTABILIZACAO_US);
+        //vTaskDelay(pdMS_TO_TICKS(LED_ESTABILIZACAO_MS));
 
         // 3. Efetua a leitura do ADC
         esp_err_t ret = adc_oneshot_read(adc_handle, CNY70_ADC_CHANNEL, &raw);
@@ -870,6 +897,7 @@ static void esp_zigbee_stack_main_task(void *pvParameters)
 void app_main(void)
 {
     check_factory_reset_button();
+    rf_antenna_external_init();
 
     esp_err_t ret = nvs_flash_init();
     if (ret == ESP_ERR_NVS_NO_FREE_PAGES || ret == ESP_ERR_NVS_NEW_VERSION_FOUND) {
