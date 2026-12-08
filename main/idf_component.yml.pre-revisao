@@ -1,0 +1,9 @@
+## IDF Component Manager Manifest File
+dependencies:
+  ## Required IDF version
+  idf:
+    version: ">=5.2"
+  espressif/esp-zigbee-lib:
+    version: "~2.0.5" # fixa na linha 2.0.x (>=2.0.5,<2.1.0): o rejoin depende do comportamento da 2.0.5
+  espressif/led_strip:
+    version: ">=2.5.0"

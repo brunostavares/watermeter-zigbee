@@ -78,20 +78,20 @@ export default {
         await reporting.bind(endpoint, coordinatorEndpoint, ['seMetering', 'genPowerCfg']);
         await reporting.currentSummDelivered(endpoint, {
             min: 10,     // Tempo mínimo em segundos entre relatórios
-            max: 3600,   // Tempo máximo em segundos
+            max: 21600,  // Tempo máximo em segundos (6 h)
             change: 1    // Variação mínima para disparar antes do tempo máximo
         });
         await endpoint.configureReporting('seMetering', [{
             attribute: 'hoursInOperation', // Ou usando o objeto explicitamente: { ID: 0x0202, type: 0x21 }
             minimumReportInterval: 10,
-            maximumReportInterval: 3600,
+            maximumReportInterval: 21600, // 6 h
             reportableChange: 1
         }]);
         try {
             await endpoint.configureReporting('genPowerCfg', [{
             attribute: 'batteryPercentageRemaining',
             minimumReportInterval: 10,
-            maximumReportInterval: 3600,
+            maximumReportInterval: 21600, // 6 h
             reportableChange: 1, // 1% de variação
         }]);
             } catch (e) {
@@ -101,7 +101,7 @@ export default {
             await endpoint.configureReporting('genPowerCfg', [{
             attribute: 'batteryVoltage',
             minimumReportInterval: 10,
-            maximumReportInterval: 3600,
+            maximumReportInterval: 21600, // 6 h
             reportableChange: 1, // 1% de variação
         }]);
             } catch (e) {

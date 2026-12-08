@@ -19,6 +19,8 @@
 #endif
 
 #include "esp_rom_sys.h"
+#include "esp_task_wdt.h"
+#include <sys/param.h>
 
 #include "alarm_timer.h"
 
@@ -30,6 +32,8 @@
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "esp_adc/adc_oneshot.h"
+#include "esp_adc/adc_cali.h"
+#include "esp_adc/adc_cali_scheme.h"
 #include "nvs_flash.h"
 #include "nvs.h"
 #include "esp_timer.h"
@@ -43,10 +47,6 @@
 #include "ezbee/af.h"
 #include "ezbee/zha.h"
 
-#include "led_strip.h"
-#define RGB_LED_GPIO        GPIO_NUM_8
-static led_strip_handle_t led_strip = NULL;
-
 // ============================================================ //
 // CONFIGURAÇÕES E PINOS
 // ============================================================ //
@@ -54,28 +54,39 @@ static led_strip_handle_t led_strip = NULL;
 #define ESP_MANUFACTURER_NAME   "TavaresLAB"
 #define ESP_MODEL_IDENTIFIER    "WaterMeter"
 
-#define CNY70_LED_GPIO          GPIO_NUM_1
+#define CNY70_LED_GPIO          GPIO_NUM_1     // D1: LED IR do CNY70 (LOW = aceso)
 #define ADC_UNIT_USED           ADC_UNIT_1
-#define CNY70_ADC_CHANNEL       ADC_CHANNEL_0  // GPIO0
-#define BATTERY_ADC_CHANNEL     ADC_CHANNEL_2  // GPIO2
+#define CNY70_ADC_CHANNEL       ADC_CHANNEL_0  // GPIO0 (D0/A0): fototransistor do CNY70
+#define BATTERY_ADC_CHANNEL     ADC_CHANNEL_2  // GPIO2 (D2/A2): bateria via divisor 1:2
+#define BATTERY_DIVISOR         2              // tensão da bateria = tensão no pino x 2
+#define BATTERY_ADC_SAMPLES     8              // média de leituras da bateria
 
 // Limites do CNY70 (Histerese)
 #define ADC_TRUE_LIMIT          300
 #define ADC_FALSE_LIMIT         1000
 
-// Intervalo de amostragem (10 segundos) e estabilização do LED IR
-#define LEITURA_INTERVALO_MS    10000
+// Amostragem adaptativa do CNY70: 10 s em repouso; 5 s durante 1 min após qualquer
+// transição (água correndo), para não perder voltas com vazão alta.
+#define LEITURA_INTERVALO_MS        10000
+#define LEITURA_INTERVALO_RAPIDO_MS 5000
+#define LEITURA_RAPIDA_DURACAO_S    60
 #define LED_ESTABILIZACAO_US    500
-#define INTERVALO_HEATBEAT      360 // O adc task roda a cada 10 segundos, o dispositivo vai enviar dados repedidos depois de 3600 seg
-#define INTERVALO_RECONNECT     780 // Quantidades de ticks do ADC (10 seg) sem receber ZCL Response para reiniciar ESP ***780 = 2h10min (no mínimo perdeu 2 heatbeats)
+#define INTERVALO_HEATBEAT_S    3600            // grava os valores atuais nos atributos a cada 1 h
+#define INTERVALO_RECONNECT_S   (2 * 3600 + 600) // 2h10 sem ZCL Response => reinicia o ESP (perdeu ao menos 2 heartbeats)
+
+// Recuperação de rede (rejoin) com backoff exponencial
+#define REJOIN_BACKOFF_MIN_MS   1000            // 1 s
+#define REJOIN_BACKOFF_MAX_MS   (5 * 60 * 1000) // 5 min (economiza bateria com a rede fora)
+#define REJOIN_GRACE_MS         5000            // espera antes do 1º rejoin após perda do parent
+#define PARENT_FAIL_THRESHOLD   3               // falhas de poll/envio ao parent para considerá-lo perdido...
+#define PARENT_FAIL_WINDOW_US   (60LL * 1000 * 1000) // ...dentro desta janela (60 s)
+// O Task WDT (CONFIG_ESP_TASK_WDT_*) reinicia o ESP se a adc_task travar (ex.: preso no lock do Zigbee)
+
 // Incremento por volta detectada (10 Litros)
 #define INCREMENTO_LITROS       10
 
 #define NVS_NAMESPACE           "water_meter"
 #define NVS_KEY_VOLTAS          "total_voltas"
-
-#define BOOT_BUTTON_GPIO    GPIO_NUM_9 
-#define RESET_HOLD_TIME_MS  3000 // Tempo necessário segurando o botão boot para reset (3 segundos)
 
 #define BATTERY_100_PERCENT     1900
 #define BATTERY_0_PERCENT       1500
@@ -84,6 +95,7 @@ static led_strip_handle_t led_strip = NULL;
 #define RF_ANT_SELECT_GPIO      GPIO_NUM_14
 
 static adc_oneshot_unit_handle_t adc_handle;
+static adc_cali_handle_t adc_cali_battery = NULL; // NULL = sem calibração disponível
 
 // ============================================================ //
 // VARIÁVEIS DE ESTADO E MEDIÇÃO
@@ -93,9 +105,12 @@ static volatile bool cny_estado = false;
 static volatile uint64_t total_voltas = 0; // Total acumulado em Litros
 static volatile bool estado_inicializado = false;
 static volatile bool zigbee_connected = false;
-static volatile uint16_t heatbeat_counter = 0;
 static volatile uint8_t battery_percentage = 100;
-static volatile uint16_t reconnect = 0;
+// Marcas de tempo em segundos desde o boot (uint32: leitura/escrita atômica no RISC-V de 32 bits)
+static volatile uint32_t last_heartbeat_s = 0;   // último envio de valores (heartbeat ou volta)
+static volatile uint32_t last_network_ok_s = 0;  // última prova de rede OK (ZCL Response/rejoin)
+static volatile bool rejoin_pending = false;          // já existe um rejoin agendado/em curso
+static uint32_t rejoin_backoff_ms = REJOIN_BACKOFF_MIN_MS; // só acessado no contexto da stack Zigbee/alarme
 
 portMUX_TYPE meter_mux = portMUX_INITIALIZER_UNLOCKED;
 
@@ -104,9 +119,33 @@ static void report_zigbee_measurement(uint64_t current_volume);
 
 static const char *TAG = "LIGHT_SLEEP_END_DEVICE";
 
-// HoursInOperation (atributo 0x0202 do Metering)
-static uint32_t seconds_in_operation = 0;   // usamos uint32_t por praticidade
-static volatile uint32_t hours_in_operation = 0;   // usamos uint32_t por praticidade
+// Segundos desde o boot. O esp_timer continua contando durante o light sleep.
+static inline uint32_t uptime_s(void)
+{
+    return (uint32_t)(esp_timer_get_time() / 1000000LL);
+}
+
+// HoursInOperation (atributo 0x0202 do Metering): horas desde o último reset/boot.
+static inline uint32_t hours_in_operation(void)
+{
+    return uptime_s() / 3600;
+}
+
+// Registra que a rede respondeu (zera o watchdog de reconexão).
+static inline void network_ok_feed(void)
+{
+    last_network_ok_s = uptime_s();
+}
+
+// Leitura consistente do total (uint64 não é atômico no RISC-V de 32 bits).
+static uint64_t get_total_voltas(void)
+{
+    uint64_t total;
+    portENTER_CRITICAL(&meter_mux);
+    total = total_voltas;
+    portEXIT_CRITICAL(&meter_mux);
+    return total;
+}
 
 
 // configura antena exterma
@@ -129,43 +168,6 @@ static void rf_antenna_external_init(void)
     gpio_hold_en(RF_ANT_SELECT_GPIO);
 }
 
-
-// --------------------------- LED ------------------------------------
-
-static void status_led_init(void)
-{
-    led_strip_config_t strip_config = {
-        .strip_gpio_num = RGB_LED_GPIO,
-        .max_leds = 1,
-        .led_model = LED_MODEL_WS2812,
-        .flags.invert_out = false,
-    };
-
-    led_strip_rmt_config_t rmt_config = {
-        .clk_src = RMT_CLK_SRC_DEFAULT,
-        .resolution_hz = 10 * 1000 * 1000, // 10MHz
-        .flags.with_dma = false,
-    };
-
-    ESP_ERROR_CHECK(led_strip_new_rmt_device(&strip_config, &rmt_config, &led_strip));
-    led_strip_clear(led_strip);
-}
-
-static void status_led_set_red(void)
-{
-    if (led_strip) {
-        // Define R=32, G=0, B=0 (valor entre 0 e 255; 32 é suficiente para economizar energia)
-        led_strip_set_pixel(led_strip, 0, 32, 0, 0); 
-        led_strip_refresh(led_strip);
-    }
-}
-
-static void status_led_off(void)
-{
-    if (led_strip) {
-        led_strip_clear(led_strip);
-    }
-}
 
 // ============================================================ //
 // ALARM TIMER (AGENDADOR DE TAREFFA) usage alarm_timer_schedule(minha_funcao, meu_argumento(uint), 5000 '5 segundos');
@@ -221,38 +223,6 @@ esp_err_t alarm_timer_schedule(alarm_timer_callback_t cb, alarm_timer_arg_t arg,
     }
 
     return ESP_OK;
-}
-
-// ============================================================ //
-// Verifica no startup se o botão de boot está pressionado para executar reset
-// ============================================================ //
-
-void check_factory_reset_button(void)
-{
-    // Configura o pino do botão BOOT como entrada com Pull-up interno
-    gpio_config_t io_conf = {
-        .pin_bit_mask = (1ULL << BOOT_BUTTON_GPIO),
-        .mode = GPIO_MODE_INPUT,
-        .pull_up_en = GPIO_PULLUP_ENABLE,
-        .pull_down_en = GPIO_PULLDOWN_DISABLE,
-        .intr_type = GPIO_INTR_DISABLE,
-    };
-    gpio_config(&io_conf);
-
-    int hold_time = 0;
-    // O botão BOOT tem lógica invertida (0 = Pressionado, 1 = Solto)
-    while (gpio_get_level(BOOT_BUTTON_GPIO) == 0) {
-        vTaskDelay(pdMS_TO_TICKS(100));
-        hold_time += 100;
-
-        if (hold_time >= RESET_HOLD_TIME_MS) {
-            // Apaga APENAS as credenciais e dados de rede Zigbee da NVS
-            esp_zigbee_factory_reset();
-            // Aguarda um momento para a gravação e reinicia o chip
-            vTaskDelay(pdMS_TO_TICKS(1000));
-            esp_restart();
-        }
-    }
 }
 
 // ============================================================ //
@@ -348,7 +318,7 @@ static void cny70_led_init(void)
     };
     ESP_ERROR_CHECK(gpio_config(&io_conf));
     gpio_set_level(CNY70_LED_GPIO, 1); // HIGH = LED IR Desligado
-    ESP_LOGI(TAG, "LED IR (GPIO6) configurado.");
+    ESP_LOGI(TAG, "LED IR (GPIO1/D1) configurado.");
 }
 
 static void adc_init(void)
@@ -364,24 +334,76 @@ static void adc_init(void)
     };
     ESP_ERROR_CHECK(adc_oneshot_config_channel(adc_handle, CNY70_ADC_CHANNEL, &config));
     ESP_ERROR_CHECK(adc_oneshot_config_channel(adc_handle, BATTERY_ADC_CHANNEL, &config));
-    ESP_LOGI(TAG, "ADC configurado: GPIO4 (CNY70) + GPIO0 (bateria)");
+    ESP_LOGI(TAG, "ADC configurado: GPIO0 (CNY70) + GPIO2 (bateria)");
+
+    // Calibração (curve fitting, eFuse de fábrica) para converter a leitura da bateria em mV.
+    adc_cali_curve_fitting_config_t cali_config = {
+        .unit_id  = ADC_UNIT_USED,
+        .atten    = ADC_ATTEN_DB_12,
+        .bitwidth = ADC_BITWIDTH_DEFAULT,
+    };
+    esp_err_t ret = adc_cali_create_scheme_curve_fitting(&cali_config, &adc_cali_battery);
+    if (ret != ESP_OK) {
+        adc_cali_battery = NULL;
+        ESP_LOGW(TAG, "Calibração do ADC indisponível (%s): tensão da bateria sem calibração",
+                 esp_err_to_name(ret));
+    }
+}
+
+// Lê a bateria com média de BATTERY_ADC_SAMPLES amostras.
+// raw_avg: média bruta (usada no cálculo de % existente); mv_battery: tensão da bateria em mV.
+// Retorna false se nenhuma leitura deu certo.
+static bool read_battery(int *raw_avg, int *mv_battery)
+{
+    int sum = 0, n = 0;
+
+    for (int i = 0; i < BATTERY_ADC_SAMPLES; i++) {
+        int raw = 0;
+        if (adc_oneshot_read(adc_handle, BATTERY_ADC_CHANNEL, &raw) == ESP_OK) {
+            sum += raw;
+            n++;
+        }
+    }
+    if (n == 0) {
+        ESP_LOGE(TAG, "Falha em todas as leituras do ADC da bateria");
+        return false;
+    }
+    *raw_avg = sum / n;
+
+    int mv_pin = 0;
+    if (adc_cali_battery && adc_cali_raw_to_voltage(adc_cali_battery, *raw_avg, &mv_pin) == ESP_OK) {
+        *mv_battery = mv_pin * BATTERY_DIVISOR;
+    } else {
+        // Sem calibração: mantém a aproximação antiga (raw ~ mV)
+        *mv_battery = *raw_avg * BATTERY_DIVISOR;
+    }
+    return true;
 }
 
 // ============================================================ //
-// TAREFA DE LEITURA DO SENSOR CNY70 (A CADA 10 SEGUNDOS)
+// TAREFA DE LEITURA DO SENSOR CNY70 (10 s EM REPOUSO / 5 s COM ÁGUA CORRENDO)
 // ============================================================ //
 static void adc_task(void *pvParameters)
 {
+    // Inscreve esta task no Task WDT: se ela travar (ex.: esperando o lock do Zigbee
+    // para sempre), o WDT dispara e reinicia o ESP. Antes, um travamento aqui também
+    // desligava o watchdog "reconnect", que roda neste mesmo loop.
+    esp_err_t wdt_ret = esp_task_wdt_add(NULL);
+    if (wdt_ret != ESP_OK) {
+        ESP_LOGE(TAG, "Falha ao inscrever adc_task no Task WDT: %s", esp_err_to_name(wdt_ret));
+    }
+
+    uint32_t leitura_rapida_ate_s = 0; // até quando amostrar a cada 5 s
+
     while (1) {
+        esp_task_wdt_reset();
         int raw = 0;
-        seconds_in_operation += 10;
-        hours_in_operation = seconds_in_operation / 3600;
 
     #if CONFIG_ESP_SLEEP_DEBUG
         esp_pm_dump_locks(stdout);
     #endif /* CONFIG_ESP_SLEEP_DEBUG */
 
-        // 1. Liga o LED IR (GPIO4 LOW)
+        // 1. Liga o LED IR (GPIO1 LOW)
         gpio_set_level(CNY70_LED_GPIO, 0);
 
         //esp_pm_dump_locks(stdout);
@@ -393,7 +415,7 @@ static void adc_task(void *pvParameters)
         // 3. Efetua a leitura do ADC
         esp_err_t ret = adc_oneshot_read(adc_handle, CNY70_ADC_CHANNEL, &raw);
 
-        // 4. Desliga o LED IR imediatamente (GPIO4 HIGH)
+        // 4. Desliga o LED IR imediatamente (GPIO1 HIGH)
         gpio_set_level(CNY70_LED_GPIO, 1);
 
         if (ret == ESP_OK) {
@@ -412,6 +434,11 @@ static void adc_task(void *pvParameters)
                 ESP_LOGI(TAG, "Estado inicial CNY: %s | ADC: %d | Total: %llu L",
                          cny_estado ? "TRUE" : "FALSE", adc_raw, total_voltas);
             } else {
+                // Qualquer transição = água correndo: amostra a cada 5 s pelo próximo 1 min
+                if (novo_estado != cny_estado) {
+                    leitura_rapida_ate_s = uptime_s() + LEITURA_RAPIDA_DURACAO_S;
+                }
+
                 // Transição FALSE -> TRUE indica detecção de volta
                 if (cny_estado == false && novo_estado == true) {
                     uint64_t novo_total;
@@ -433,18 +460,25 @@ static void adc_task(void *pvParameters)
             ESP_LOGE(TAG, "Erro na leitura do ADC: %s", esp_err_to_name(ret));
         }
 
-        heatbeat_counter++;
-        if (heatbeat_counter >= INTERVALO_HEATBEAT) {
+        uint32_t agora_s = uptime_s();
+
+        // Heartbeat: 1 h depois do último envio (volta ou heartbeat)
+        if ((agora_s - last_heartbeat_s) >= INTERVALO_HEATBEAT_S) {
             ESP_LOGI(TAG, ">>> Enviando Heatbeat...");
-            report_zigbee_measurement(total_voltas);
+            report_zigbee_measurement(get_total_voltas());
         }
 
-        reconnect++; //zerado no esp_zigbee_zcl_core_action_handler
-        if (reconnect >= INTERVALO_RECONNECT) {
+        // Watchdog de reconexão: last_network_ok_s é atualizado ao receber ZCL Default
+        // Response e ao (re)entrar na rede
+        if ((agora_s - last_network_ok_s) >= INTERVALO_RECONNECT_S) {
             ESP_LOGE(TAG, ">>> REINICIANDO ESP");
             esp_restart();
         }
-        vTaskDelay(pdMS_TO_TICKS(LEITURA_INTERVALO_MS));
+
+        uint32_t intervalo_ms = ((int32_t)(leitura_rapida_ate_s - agora_s) > 0)
+                                    ? LEITURA_INTERVALO_RAPIDO_MS
+                                    : LEITURA_INTERVALO_MS;
+        vTaskDelay(pdMS_TO_TICKS(intervalo_ms));
     }
 }
 
@@ -460,10 +494,11 @@ static void report_zigbee_measurement(uint64_t current_volume)
 
     ezb_zcl_uint48_t volume_total_u48 = (ezb_zcl_uint48_t)(current_volume & 0xFFFFFFFFFFFFULL);
 
-    // Leitura do ADC Battery
-    int battery_raw;
-    adc_oneshot_read(adc_handle, BATTERY_ADC_CHANNEL, &battery_raw);
-    ESP_LOGI(TAG, "Bateria: %d", battery_raw);
+    // Leitura da bateria (média de BATTERY_ADC_SAMPLES amostras, tensão calibrada)
+    int battery_raw = 0;
+    int battery_mv  = 0;
+    bool battery_ok = read_battery(&battery_raw, &battery_mv);
+    ESP_LOGI(TAG, "Bateria: raw=%d | %d mV", battery_raw, battery_mv);
 
     esp_zigbee_lock_acquire(portMAX_DELAY);
 
@@ -477,8 +512,8 @@ static void report_zigbee_measurement(uint64_t current_volume)
         &volume_total_u48,
         false
     );
-    // HOURS_IN_OPERATION
-    uint32_t value = hours_in_operation;
+    // HOURS_IN_OPERATION (horas desde o último boot, via esp_timer)
+    uint32_t value = hours_in_operation();
     ezb_zcl_set_attr_value(
         HA_ENDPOINT,
         EZB_ZCL_CLUSTER_ID_METERING,
@@ -489,42 +524,91 @@ static void report_zigbee_measurement(uint64_t current_volume)
         false
     );
 
-    // BATTERY_VOLTAGE
-    uint8_t bat_voltage = (uint8_t)((battery_raw * 2) / 100);
-    ezb_zcl_set_attr_value(
-        HA_ENDPOINT,
-        EZB_ZCL_CLUSTER_ID_POWER_CONFIG,
-        EZB_ZCL_CLUSTER_SERVER,
-        EZB_ZCL_ATTR_POWER_CONFIG_BATTERY_VOLTAGE_ID,
-        EZB_ZCL_STD_MANUF_CODE,              // manufacturer code
-        &bat_voltage,
-        false
-    );
-    ESP_LOGI(TAG, "Bateria percent: %d", bat_voltage);
+    if (battery_ok) {
+        // BATTERY_VOLTAGE (unidade ZCL: 100 mV, com arredondamento)
+        uint8_t bat_voltage = (uint8_t)MIN((battery_mv + 50) / 100, 0xFF);
+        ezb_zcl_set_attr_value(
+            HA_ENDPOINT,
+            EZB_ZCL_CLUSTER_ID_POWER_CONFIG,
+            EZB_ZCL_CLUSTER_SERVER,
+            EZB_ZCL_ATTR_POWER_CONFIG_BATTERY_VOLTAGE_ID,
+            EZB_ZCL_STD_MANUF_CODE,              // manufacturer code
+            &bat_voltage,
+            false
+        );
+        ESP_LOGI(TAG, "Bateria tensão: %d x100 mV", bat_voltage);
 
-    // BATTERY_PERCENTAGE
-    uint8_t bat_percentage = calculate_battery_percentage(battery_raw);
-    ezb_zcl_set_attr_value(
-        HA_ENDPOINT,
-        EZB_ZCL_CLUSTER_ID_POWER_CONFIG,
-        EZB_ZCL_CLUSTER_SERVER,
-        EZB_ZCL_ATTR_POWER_CONFIG_BATTERY_PERCENTAGE_REMAINING_ID,
-        EZB_ZCL_STD_MANUF_CODE,              // manufacturer code
-        &bat_percentage,
-        false
-    );
-    ESP_LOGI(TAG, "Bateria percent: %d", bat_percentage);
+        // BATTERY_PERCENTAGE (cálculo inalterado: mesma escala bruta de antes, agora com média)
+        uint8_t bat_percentage = calculate_battery_percentage(battery_raw);
+        ezb_zcl_set_attr_value(
+            HA_ENDPOINT,
+            EZB_ZCL_CLUSTER_ID_POWER_CONFIG,
+            EZB_ZCL_CLUSTER_SERVER,
+            EZB_ZCL_ATTR_POWER_CONFIG_BATTERY_PERCENTAGE_REMAINING_ID,
+            EZB_ZCL_STD_MANUF_CODE,              // manufacturer code
+            &bat_percentage,
+            false
+        );
+        ESP_LOGI(TAG, "Bateria percent: %d", bat_percentage);
+    }
 
-    heatbeat_counter = 0; // zera o heatbeat sempre que há envio de informações
+    last_heartbeat_s = uptime_s(); // reinicia a contagem do heartbeat a cada envio
     esp_zigbee_lock_release();
     ESP_LOGI(TAG, "Reporte enviado ao Z2M");
 }
 
+// ============================================================ //
+// RECUPERAÇÃO DE REDE (REJOIN)
+// ============================================================ //
+
 static void esp_zigbee_alarm_bdb_commissioning(alarm_timer_arg_t arg)
 {
     esp_zigbee_lock_acquire(portMAX_DELAY);
-    (void)ezb_bdb_start_top_level_commissioning(arg);
+    ezb_err_t ret = ezb_bdb_start_top_level_commissioning(arg);
     esp_zigbee_lock_release();
+
+    if (ret != EZB_ERR_NONE) {
+        // A stack recusou iniciar o commissioning (estado inválido/ocupada).
+        // O reboot é o caminho documentado de recuperação: um device que já entrou
+        // na rede tenta o rejoin automaticamente na inicialização.
+        ESP_LOGE(TAG, "BDB commissioning(mode 0x%02x) recusado (0x%04x): reiniciando ESP",
+                 (unsigned)arg, (unsigned)ret);
+        esp_restart();
+    }
+}
+
+// Marca o device como conectado e zera todo o estado de recuperação.
+static void zigbee_on_network_ready(void)
+{
+    zigbee_connected  = true;
+    rejoin_pending    = false;
+    rejoin_backoff_ms = REJOIN_BACKOFF_MIN_MS;
+    network_ok_feed();
+}
+
+// Agenda uma nova tentativa de commissioning com backoff exponencial (1 s -> 5 min).
+// mode: EZB_BDB_MODE_INITIALIZATION (rejoin na rede conhecida) ou
+//       EZB_BDB_MODE_NETWORK_STEERING (join como device novo).
+static void zigbee_schedule_retry(alarm_timer_arg_t mode, uint32_t delay_ms)
+{
+    zigbee_connected = false;
+    rejoin_pending   = true;
+
+    ESP_LOGW(TAG, "Nova tentativa de commissioning(mode 0x%02x) em %lu ms",
+             (unsigned)mode, (unsigned long)delay_ms);
+
+    if (alarm_timer_schedule(esp_zigbee_alarm_bdb_commissioning, mode, delay_ms) != ESP_OK) {
+        ESP_LOGE(TAG, "Falha ao agendar o retry: reiniciando ESP");
+        esp_restart();
+    }
+}
+
+// Retry após falha: usa o backoff atual e dobra para a próxima vez.
+static void zigbee_retry_with_backoff(alarm_timer_arg_t mode)
+{
+    uint32_t delay_ms = rejoin_backoff_ms;
+    rejoin_backoff_ms = MIN(rejoin_backoff_ms * 2, REJOIN_BACKOFF_MAX_MS);
+    zigbee_schedule_retry(mode, delay_ms);
 }
 
 static bool esp_zigbee_app_signal_handler(const ezb_app_signal_t *app_signal)
@@ -535,7 +619,6 @@ static bool esp_zigbee_app_signal_handler(const ezb_app_signal_t *app_signal)
     case EZB_ZDO_SIGNAL_SKIP_STARTUP:
         ESP_LOGI(TAG, "EZB_ZDO_SIGNAL_SKIP_STARTUP");
         ESP_LOGI(TAG, "Initialize Zigbee stack");
-        status_led_set_red();
         ezb_bdb_start_top_level_commissioning(EZB_BDB_MODE_INITIALIZATION);
         break;
     case EZB_BDB_SIGNAL_DEVICE_FIRST_START:
@@ -545,17 +628,18 @@ static bool esp_zigbee_app_signal_handler(const ezb_app_signal_t *app_signal)
         if (status == EZB_BDB_STATUS_SUCCESS) {
             ESP_LOGI(TAG, "Device started up in%s factory-reset mode", ezb_bdb_is_factory_new() ? "" : " non");
             if (ezb_bdb_is_factory_new()) {
-                status_led_set_red();
                 ezb_bdb_start_top_level_commissioning(EZB_BDB_MODE_NETWORK_STEERING);
             } else {
-                ESP_LOGI(TAG, "Device reboot");
-                zigbee_connected = true;
-                status_led_off();
+                // Rejoin bem-sucedido (no boot ou numa recuperação após perder o parent)
+                ESP_LOGI(TAG, "Device reboot/rejoin OK: Short Address(0x%04hx), Channel(%d)",
+                         ezb_nwk_get_short_address(), ezb_nwk_get_current_channel());
+                zigbee_on_network_ready();
             }
         } else {
-            ESP_LOGW(TAG, "%s failed with status(0x%02x), please retry", ezb_app_signal_to_string(signal_type), status);
-            status_led_set_red();
-            alarm_timer_schedule(esp_zigbee_alarm_bdb_commissioning, EZB_BDB_MODE_INITIALIZATION, 1000);
+            // Rede indisponível (ex.: coordenador desligado). Tenta de novo com backoff,
+            // sem martelar o rádio a cada 1 s enquanto a rede estiver fora.
+            ESP_LOGW(TAG, "%s failed with status(0x%02x), retrying", ezb_app_signal_to_string(signal_type), status);
+            zigbee_retry_with_backoff(EZB_BDB_MODE_INITIALIZATION);
         }
     } break;
     case EZB_BDB_SIGNAL_STEERING: {
@@ -566,37 +650,49 @@ static bool esp_zigbee_app_signal_handler(const ezb_app_signal_t *app_signal)
             ezb_nwk_get_extended_panid(&extended_pan_id);
             ESP_LOGI(TAG, "Joined network successfully: PAN ID(0x%04hx, EXT: 0x%llx), Channel(%d), Short Address(0x%04hx)",
                      ezb_nwk_get_panid(), extended_pan_id.u64, ezb_nwk_get_current_channel(), ezb_nwk_get_short_address());
-            zigbee_connected = true;
-            status_led_off();
+            zigbee_on_network_ready();
         } else {
             ESP_LOGW(TAG, "Failed to join network with status(0x%02x)", status);
-            status_led_set_red();
-            alarm_timer_schedule(esp_zigbee_alarm_bdb_commissioning, EZB_BDB_MODE_NETWORK_STEERING, 1000);
+            zigbee_retry_with_backoff(EZB_BDB_MODE_NETWORK_STEERING);
         }
     } break;
     case EZB_ZDO_SIGNAL_LEAVE: {
         ESP_LOGI(TAG, "EZB_ZDO_SIGNAL_LEAVE:");
         const ezb_zdo_signal_leave_params_t *leave_params = ezb_app_signal_get_params(app_signal);
         ESP_LOGI(TAG, "Left network successfully with type(0x%02x)", leave_params->leave_type);
-        status_led_set_red();
+        // Saiu da rede (ex.: removido pelo Z2M). Fica fora até um novo pareamento:
+        // para parear de novo, apague a flash pela USB (idf.py erase-flash) e grave o firmware.
+        zigbee_connected = false;
     } break;
-    // Rejoin se perder conexão com parent
+    // Perda do parent: tenta o rejoin pela inicialização BDB, que na esp-zigbee-lib 2.0.5
+    // faz secure rejoin e TC rejoin em todos os canais. NÃO faz self-leave: na 2.0.5 este
+    // sinal dispara a cada envio/poll falho ao parent (com keep_alive de 5 s, a cada ~5 s
+    // durante uma queda), e o leave repetido deixava o device fora da rede de vez.
     case EZB_NWK_SIGNAL_NETWORK_STATUS: {
-    const ezb_nwk_signal_network_status_params_t *params =
-        ezb_app_signal_get_params(app_signal);
+        const ezb_nwk_signal_network_status_params_t *params = ezb_app_signal_get_params(app_signal);
 
-    if (params->status ==
-        EZB_NWK_NETWORK_STATUS_PARENT_LINK_FAILURE) {
-            ezb_zdo_nwk_mgmt_leave_req_t leave_req = {
-                .dst_nwk_addr = ezb_nwk_get_short_address(),
-                .field = {
-                    .remove_children = false,
-                    .rejoin = true,
-                },
-            };
-            ezb_zdo_nwk_mgmt_leave_req(&leave_req);
-            zigbee_connected = false;
-            ESP_LOGW(TAG, "Parent link failure: requesting rejoin");
+        if (params->status == EZB_NWK_NETWORK_STATUS_PARENT_LINK_FAILURE) {
+            // Uma falha isolada de poll/envio é normal (ruído, parent ocupado). Só considera
+            // o parent perdido após PARENT_FAIL_THRESHOLD falhas dentro de PARENT_FAIL_WINDOW_US.
+            static uint8_t parent_fail_count = 0;
+            static int64_t parent_fail_first_us = 0;
+            int64_t now_us = esp_timer_get_time();
+
+            if (parent_fail_count == 0 || (now_us - parent_fail_first_us) > PARENT_FAIL_WINDOW_US) {
+                parent_fail_count = 0;
+                parent_fail_first_us = now_us;
+            }
+            parent_fail_count++;
+            ESP_LOGW(TAG, "Parent link failure (%u/%u)", parent_fail_count, PARENT_FAIL_THRESHOLD);
+
+            if (parent_fail_count >= PARENT_FAIL_THRESHOLD && !rejoin_pending) {
+                ESP_LOGW(TAG, "Parent perdido: agendando rejoin");
+                parent_fail_count = 0;
+                zigbee_schedule_retry(EZB_BDB_MODE_INITIALIZATION, REJOIN_GRACE_MS);
+            }
+            // Se já há rejoin agendado, ignora os avisos repetidos.
+        } else {
+            ESP_LOGI(TAG, "NWK network status(0x%02x)", params->status);
         }
     } break;
     case EZB_NWK_SIGNAL_PERMIT_JOIN_STATUS: {
@@ -626,7 +722,7 @@ static void esp_zigbee_zcl_core_action_handler(ezb_zcl_core_action_callback_id_t
     case EZB_ZCL_CORE_DEFAULT_RSP_CB_ID: {
         ezb_zcl_cmd_default_rsp_message_t *default_rsp = (ezb_zcl_cmd_default_rsp_message_t *)message;
         ESP_LOGI(TAG, "Received ZCL Default Response with status(0x%02x)", default_rsp->in.status_code);
-        reconnect = 0;
+        network_ok_feed();
     } break;
     default:
         ESP_LOGW(TAG, "ZCL Core Action: ID(0x%04lx)", callback_id);
@@ -656,7 +752,7 @@ esp_err_t esp_zigbee_create_sleepy_metering_device(void)
     // ---------- Metering ----------
 
     ezb_zcl_metering_cluster_server_config_t metering_cfg = {
-        .current_summation_delivered = total_voltas,
+        .current_summation_delivered = get_total_voltas(), // lido da task do Zigbee: usa o mux
         .status = EZB_ZCL_METERING_STATUS_DEFAULT_VALUE,
         .unit_of_measure = EZB_ZCL_METERING_UNIT_M3_M3H_BINARY,
         .summation_formatting = 0x12,
@@ -896,7 +992,6 @@ static void esp_zigbee_stack_main_task(void *pvParameters)
 
 void app_main(void)
 {
-    check_factory_reset_button();
     rf_antenna_external_init();
 
     esp_err_t ret = nvs_flash_init();
@@ -913,9 +1008,6 @@ void app_main(void)
     ESP_LOGI(TAG, "Hidrômetro CNY70 + Zigbee (SDK v2.x) - Iniciando");
     ESP_LOGI(TAG, "========================================");
 
-    status_led_init();
-    status_led_set_red();
-
     carregar_total_voltas();
     cny70_led_init();
     adc_init();
@@ -925,6 +1017,6 @@ void app_main(void)
 #endif
 
     ESP_LOGI(TAG, "Start ESP Zigbee Stack");
-    xTaskCreate(adc_task, "cny70_adc_task", 3072, NULL, 5, NULL);
+    xTaskCreate(adc_task, "cny70_adc_task", 4096, NULL, 5, NULL);
     xTaskCreate(esp_zigbee_stack_main_task, "Zigbee_main", 4096, NULL, 5, NULL);
 }
