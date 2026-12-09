@@ -77,9 +77,7 @@
 // Recuperação de rede (rejoin) com backoff exponencial
 #define REJOIN_BACKOFF_MIN_MS   1000            // 1 s
 #define REJOIN_BACKOFF_MAX_MS   (5 * 60 * 1000) // 5 min (economiza bateria com a rede fora)
-#define REJOIN_GRACE_MS         5000            // espera antes do 1º rejoin após perda do parent
-#define PARENT_FAIL_THRESHOLD   3               // falhas de poll/envio ao parent para considerá-lo perdido...
-#define PARENT_FAIL_WINDOW_US   (60LL * 1000 * 1000) // ...dentro desta janela (60 s)
+#define REJOIN_GRACE_MS         5000            // espera antes do 1º rejoin após PARENT_LOST
 // O Task WDT (CONFIG_ESP_TASK_WDT_*) reinicia o ESP se a adc_task travar (ex.: preso no lock do Zigbee)
 
 // Incremento por volta detectada (10 Litros)
@@ -104,7 +102,10 @@ static volatile int adc_raw = 0;
 static volatile bool cny_estado = false;
 static volatile uint64_t total_voltas = 0; // Total acumulado em Litros
 static volatile bool estado_inicializado = false;
-static volatile bool zigbee_connected = false;
+// true após esp_zigbee_start(): a partir daí o lock e a API ZCL podem ser usados.
+// Nunca volta a false. Gravar atributos com a rede fora é inofensivo (só atualiza o
+// valor local; a stack envia nos próximos reports quando a rede voltar).
+static volatile bool zigbee_stack_ready = false;
 static volatile uint8_t battery_percentage = 100;
 // Marcas de tempo em segundos desde o boot (uint32: leitura/escrita atômica no RISC-V de 32 bits)
 static volatile uint32_t last_heartbeat_s = 0;   // último envio de valores (heartbeat ou volta)
@@ -488,8 +489,8 @@ static void adc_task(void *pvParameters)
 
 static void report_zigbee_measurement(uint64_t current_volume)
 {
-    if (!zigbee_connected) {
-        return;
+    if (!zigbee_stack_ready) {
+        return; // stack ainda não inicializada (boot): o lock do Zigbee não existe
     }
 
     ezb_zcl_uint48_t volume_total_u48 = (ezb_zcl_uint48_t)(current_volume & 0xFFFFFFFFFFFFULL);
@@ -577,10 +578,9 @@ static void esp_zigbee_alarm_bdb_commissioning(alarm_timer_arg_t arg)
     }
 }
 
-// Marca o device como conectado e zera todo o estado de recuperação.
+// Entrou/voltou para a rede: zera todo o estado de recuperação.
 static void zigbee_on_network_ready(void)
 {
-    zigbee_connected  = true;
     rejoin_pending    = false;
     rejoin_backoff_ms = REJOIN_BACKOFF_MIN_MS;
     network_ok_feed();
@@ -591,8 +591,7 @@ static void zigbee_on_network_ready(void)
 //       EZB_BDB_MODE_NETWORK_STEERING (join como device novo).
 static void zigbee_schedule_retry(alarm_timer_arg_t mode, uint32_t delay_ms)
 {
-    zigbee_connected = false;
-    rejoin_pending   = true;
+    rejoin_pending = true;
 
     ESP_LOGW(TAG, "Nova tentativa de commissioning(mode 0x%02x) em %lu ms",
              (unsigned)mode, (unsigned long)delay_ms);
@@ -662,35 +661,22 @@ static bool esp_zigbee_app_signal_handler(const ezb_app_signal_t *app_signal)
         ESP_LOGI(TAG, "Left network successfully with type(0x%02x)", leave_params->leave_type);
         // Saiu da rede (ex.: removido pelo Z2M). Fica fora até um novo pareamento:
         // para parear de novo, apague a flash pela USB (idf.py erase-flash) e grave o firmware.
-        zigbee_connected = false;
     } break;
-    // Perda do parent: tenta o rejoin pela inicialização BDB, que na esp-zigbee-lib 2.0.5
-    // faz secure rejoin e TC rejoin em todos os canais. NÃO faz self-leave: na 2.0.5 este
-    // sinal dispara a cada envio/poll falho ao parent (com keep_alive de 5 s, a cada ~5 s
-    // durante uma queda), e o leave repetido deixava o device fora da rede de vez.
+    // Parent perdido de verdade: o keep-alive falhou durante um ED timeout inteiro (64 min).
+    // Faz o rejoin pela inicialização BDB, que na esp-zigbee-lib 2.0.5 tenta secure rejoin e
+    // TC rejoin em todos os canais; falhas seguem com backoff até a rede voltar.
+    case EZB_ZDO_SIGNAL_PARENT_LOST:
+        if (!rejoin_pending) {
+            ESP_LOGW(TAG, "EZB_ZDO_SIGNAL_PARENT_LOST: agendando rejoin");
+            zigbee_schedule_retry(EZB_BDB_MODE_INITIALIZATION, REJOIN_GRACE_MS);
+        }
+        break;
+    // Falhas de poll/envio ao parent (na 2.0.5, a cada falha). São transitórias e a stack
+    // se recupera sozinha quando o parent volta: apenas registra, sem rejoin nem leave.
     case EZB_NWK_SIGNAL_NETWORK_STATUS: {
         const ezb_nwk_signal_network_status_params_t *params = ezb_app_signal_get_params(app_signal);
-
         if (params->status == EZB_NWK_NETWORK_STATUS_PARENT_LINK_FAILURE) {
-            // Uma falha isolada de poll/envio é normal (ruído, parent ocupado). Só considera
-            // o parent perdido após PARENT_FAIL_THRESHOLD falhas dentro de PARENT_FAIL_WINDOW_US.
-            static uint8_t parent_fail_count = 0;
-            static int64_t parent_fail_first_us = 0;
-            int64_t now_us = esp_timer_get_time();
-
-            if (parent_fail_count == 0 || (now_us - parent_fail_first_us) > PARENT_FAIL_WINDOW_US) {
-                parent_fail_count = 0;
-                parent_fail_first_us = now_us;
-            }
-            parent_fail_count++;
-            ESP_LOGW(TAG, "Parent link failure (%u/%u)", parent_fail_count, PARENT_FAIL_THRESHOLD);
-
-            if (parent_fail_count >= PARENT_FAIL_THRESHOLD && !rejoin_pending) {
-                ESP_LOGW(TAG, "Parent perdido: agendando rejoin");
-                parent_fail_count = 0;
-                zigbee_schedule_retry(EZB_BDB_MODE_INITIALIZATION, REJOIN_GRACE_MS);
-            }
-            // Se já há rejoin agendado, ignora os avisos repetidos.
+            ESP_LOGW(TAG, "Parent link failure (transitória)");
         } else {
             ESP_LOGI(TAG, "NWK network status(0x%02x)", params->status);
         }
@@ -982,6 +968,9 @@ static void esp_zigbee_stack_main_task(void *pvParameters)
     ESP_ERROR_CHECK(esp_zigbee_create_sleepy_metering_device());
 
     ESP_ERROR_CHECK(esp_zigbee_start(false));
+
+    // Stack inicializada: a adc_task já pode usar o lock e gravar atributos.
+    zigbee_stack_ready = true;
 
     esp_zigbee_launch_mainloop();
 
