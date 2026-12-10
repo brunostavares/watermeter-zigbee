@@ -61,6 +61,13 @@
 #define BATTERY_DIVISOR         2              // tensão da bateria = tensão no pino x 2
 #define BATTERY_ADC_SAMPLES     8              // média de leituras da bateria
 
+// Tensão da bateria em mV (o BatteryVoltage padrão do ZCL só tem resolução de 100 mV).
+// Atributo do fabricante no cluster Power Configuration (genPowerCfg):
+//   ID 0xF000, tipo uint16 (0x21), manufacturer code 0x131B. Arredondado para 10 mV.
+#define WATERMETER_MANUF_CODE       0x131B
+#define ATTR_BATTERY_MV_ID          0xF000
+#define BATTERY_MV_RESOLUCAO        10
+
 // Limites do CNY70 (Histerese)
 #define ADC_TRUE_LIMIT          300
 #define ADC_FALSE_LIMIT         1000
@@ -72,7 +79,8 @@
 #define LEITURA_RAPIDA_DURACAO_S    60
 #define LED_ESTABILIZACAO_US    500
 #define INTERVALO_HEATBEAT_S    3600            // grava os valores atuais nos atributos a cada 1 h
-#define INTERVALO_RECONNECT_S   (2 * 3600 + 600) // 2h10 sem ZCL Response => reinicia o ESP (perdeu ao menos 2 heartbeats)
+#define INTERVALO_RECONNECT_S   (4 * 3600 + 600) // 4h10 sem ZCL Response => reinicia o ESP
+                                                 // (sem consumo, o device só fala a cada ~2 h: tolera perder 1 report)
 
 // Recuperação de rede (rejoin) com backoff exponencial
 #define REJOIN_BACKOFF_MIN_MS   1000            // 1 s
@@ -526,18 +534,19 @@ static void report_zigbee_measurement(uint64_t current_volume)
     );
 
     if (battery_ok) {
-        // BATTERY_VOLTAGE (unidade ZCL: 100 mV, com arredondamento)
-        uint8_t bat_voltage = (uint8_t)MIN((battery_mv + 50) / 100, 0xFF);
+        // BATTERY mV (atributo do fabricante), arredondado para BATTERY_MV_RESOLUCAO
+        int mv_rounded = ((battery_mv + BATTERY_MV_RESOLUCAO / 2) / BATTERY_MV_RESOLUCAO) * BATTERY_MV_RESOLUCAO;
+        uint16_t bat_mv = (uint16_t)MIN(MAX(mv_rounded, 0), 0xFFFF);
         ezb_zcl_set_attr_value(
             HA_ENDPOINT,
             EZB_ZCL_CLUSTER_ID_POWER_CONFIG,
             EZB_ZCL_CLUSTER_SERVER,
-            EZB_ZCL_ATTR_POWER_CONFIG_BATTERY_VOLTAGE_ID,
-            EZB_ZCL_STD_MANUF_CODE,              // manufacturer code
-            &bat_voltage,
+            ATTR_BATTERY_MV_ID,
+            WATERMETER_MANUF_CODE,
+            &bat_mv,
             false
         );
-        ESP_LOGI(TAG, "Bateria tensão: %d x100 mV", bat_voltage);
+        ESP_LOGI(TAG, "Bateria tensão: %u mV", bat_mv);
 
         // BATTERY_PERCENTAGE (cálculo inalterado: mesma escala bruta de antes, agora com média)
         uint8_t bat_percentage = calculate_battery_percentage(battery_raw);
@@ -782,12 +791,6 @@ esp_err_t esp_zigbee_create_sleepy_metering_device(void)
                                        EZB_ZCL_ATTR_POWER_CONFIG_BATTERY_PERCENTAGE_REMAINING_ID,
                                        &battery_percentage_init);
 
-    // ===== NOVO: Battery voltage =====
-    ezb_zcl_uint24_t battery_voltage_init = 0;
-    ezb_zcl_power_config_cluster_desc_add_attr(power_desc,
-                                       EZB_ZCL_ATTR_POWER_CONFIG_BATTERY_VOLTAGE_ID,
-                                       &battery_voltage_init);
-
     // ============================================================
     // ATRIBUTOS REPORTÁVEIS — usando a função genérica
     // ============================================================
@@ -841,17 +844,20 @@ esp_err_t esp_zigbee_create_sleepy_metering_device(void)
         ESP_LOGI(TAG, "BATTERY PERCENTAGE adicionado e configurado como REPORTABLE");
     }
 
-    // BATTERY VOLTAGE JÁ EXISTE → só força a flag de reporting
-    ezb_zcl_attr_desc_t bat_voltage_attr = ezb_zcl_cluster_get_attr_desc(
+    // BATTERY VOLTAGE em mV (atributo do fabricante, reportável)
+    uint16_t battery_mv_init = 0;
+    ezb_err_t mv_ret = ezb_zcl_cluster_desc_add_manuf_attr(
         power_desc,
-        EZB_ZCL_ATTR_POWER_CONFIG_BATTERY_VOLTAGE_ID,
-        EZB_ZCL_STD_MANUF_CODE
+        ATTR_BATTERY_MV_ID,
+        EZB_ZCL_ATTR_TYPE_UINT16,
+        EZB_ZCL_ATTR_ACCESS_READ | EZB_ZCL_ATTR_ACCESS_REPORTING,
+        WATERMETER_MANUF_CODE,
+        &battery_mv_init
     );
-
-    if (bat_voltage_attr != EZB_INVALID_ZCL_ATTR_DESC) {
-        ezb_zcl_attr_desc_set_access(bat_voltage_attr,
-            EZB_ZCL_ATTR_ACCESS_READ | EZB_ZCL_ATTR_ACCESS_REPORTING);
-        ESP_LOGI(TAG, "BATTERY VOLTAGE adicionado e configurado como REPORTABLE");
+    if (mv_ret == EZB_ERR_NONE) {
+        ESP_LOGI(TAG, "BATTERY mV (0xF000, manuf 0x131B) adicionado e configurado como REPORTABLE");
+    } else {
+        ESP_LOGE(TAG, "Falha ao adicionar o atributo de bateria em mV: 0x%04x", (unsigned)mv_ret);
     }
 
     // ---------- Endpoint ----------
