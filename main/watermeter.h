@@ -1,7 +1,7 @@
 /*
  * SPDX-FileCopyrightText: 2022-2026 Espressif Systems (Shanghai) CO LTD
  *
- * SPDX-License-Identisfier: CC0-1.0
+ * SPDX-License-Identifier: CC0-1.0
  */
 
 #pragma once
@@ -12,6 +12,12 @@
 #define ESP_ZIGBEE_HA_ON_OFF_SWITCH_EP_ID (10)
 
 #define ESP_ZIGBEE_STORAGE_PARTITION_NAME "nvs"
+
+// Identificação do firmware para o OTA. AUMENTE a versão a cada firmware publicado:
+// o Zigbee2MQTT só oferece a atualização se a versão do arquivo for maior que a do device.
+#define WATERMETER_FW_VERSION      0x00000001
+#define WATERMETER_OTA_IMAGE_TYPE  0x574D   // "WM"
+#define WATERMETER_MANUF_CODE      0x131B   // Espressif
 
 #define ESP_ZIGBEE_ZED_CONFIG()                         \
     {                                                   \

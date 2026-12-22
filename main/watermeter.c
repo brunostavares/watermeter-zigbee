@@ -27,6 +27,7 @@
 #include "esp_zigbee.h"
 
 #include "watermeter.h"
+#include "ota_zigbee.h"
 
 #include "driver/gpio.h"
 #include "freertos/FreeRTOS.h"
@@ -63,8 +64,7 @@
 
 // Tensão da bateria em mV (o BatteryVoltage padrão do ZCL só tem resolução de 100 mV).
 // Atributo do fabricante no cluster Power Configuration (genPowerCfg):
-//   ID 0xF000, tipo uint16 (0x21), manufacturer code 0x131B. Arredondado para 10 mV.
-#define WATERMETER_MANUF_CODE       0x131B
+//   ID 0xF000, tipo uint16 (0x21), manufacturer code 0x131B (watermeter.h). Arredondado para 10 mV.
 #define ATTR_BATTERY_MV_ID          0xF000
 #define BATTERY_MV_RESOLUCAO        10
 
@@ -86,6 +86,17 @@
 #define REJOIN_BACKOFF_MIN_MS   1000            // 1 s
 #define REJOIN_BACKOFF_MAX_MS   (5 * 60 * 1000) // 5 min (economiza bateria com a rede fora)
 #define REJOIN_GRACE_MS         5000            // espera antes do 1º rejoin após PARENT_LOST
+
+// Rejoin antecipado: não espera o PARENT_LOST (64 min) nem o watchdog de 4h10.
+//  1. Falhas seguidas ao falar com o parent por 5 min  => rejoin (ex.: roteador desligado)
+//  2. 2h15 sem ZCL Response, mesmo sem falhas          => rejoin (rede de segurança: sem
+//     consumo o device só fala a cada ~2 h)
+//  3. Rejoin não resolveu em 15 min                    => reinicia o ESP (rejoin limpo no boot)
+#define LINK_FALHA_INTERVALO_S  12              // falhas com até 12 s entre si = mesma sequência (poll a cada 5 s)
+#define LINK_FALHA_DURACAO_S    (5 * 60)
+#define INTERVALO_REJOIN_S      (2 * 3600 + 900)
+#define REJOIN_LIMITE_S         (15 * 60)
+#define LINK_ESTAVEL_S          60              // 1 min sem falhas contínuas após o rejoin = recuperado
 // O Task WDT (CONFIG_ESP_TASK_WDT_*) reinicia o ESP se a adc_task travar (ex.: preso no lock do Zigbee)
 
 // Incremento por volta detectada (10 Litros)
@@ -118,13 +129,21 @@ static volatile uint8_t battery_percentage = 100;
 // Marcas de tempo em segundos desde o boot (uint32: leitura/escrita atômica no RISC-V de 32 bits)
 static volatile uint32_t last_heartbeat_s = 0;   // último envio de valores (heartbeat ou volta)
 static volatile uint32_t last_network_ok_s = 0;  // última prova de rede OK (ZCL Response/rejoin)
+static volatile uint32_t last_zcl_ok_s = 0;      // última resposta real do coordenador (ZCL Response/OTA)
 static volatile bool rejoin_pending = false;          // já existe um rejoin agendado/em curso
 static uint32_t rejoin_backoff_ms = REJOIN_BACKOFF_MIN_MS; // só acessado no contexto da stack Zigbee/alarme
+// Sequência de falhas de comunicação com o parent (0 = nenhuma). Escrito pela stack Zigbee.
+static volatile uint32_t link_falha_inicio_s = 0;
+static volatile uint32_t link_falha_ultima_s = 0;
+static volatile bool rede_ok_neste_boot = false;      // já entrou na rede desde o boot
+static uint32_t recuperacao_inicio_s = 0;             // rejoin antecipado em curso (0 = não). Só na adc_task
+static uint32_t recuperacao_ok_s = 0;                 // quando a rede voltou a responder. Só na adc_task
 
 portMUX_TYPE meter_mux = portMUX_INITIALIZER_UNLOCKED;
 
 // Protótipo
 static void report_zigbee_measurement(uint64_t current_volume);
+static void verificar_rede(void);
 
 static const char *TAG = "LIGHT_SLEEP_END_DEVICE";
 
@@ -140,10 +159,17 @@ static inline uint32_t hours_in_operation(void)
     return uptime_s() / 3600;
 }
 
-// Registra que a rede respondeu (zera o watchdog de reconexão).
+// Registra que a rede respondeu (ZCL Response ou rejoin).
 static inline void network_ok_feed(void)
 {
     last_network_ok_s = uptime_s();
+}
+
+// Registra uma resposta real do coordenador (zera o watchdog de 4h10).
+static inline void zcl_ok_feed(void)
+{
+    last_zcl_ok_s = uptime_s();
+    network_ok_feed();
 }
 
 // Leitura consistente do total (uint64 não é atômico no RISC-V de 32 bits).
@@ -477,9 +503,12 @@ static void adc_task(void *pvParameters)
             report_zigbee_measurement(get_total_voltas());
         }
 
-        // Watchdog de reconexão: last_network_ok_s é atualizado ao receber ZCL Default
-        // Response e ao (re)entrar na rede
-        if ((agora_s - last_network_ok_s) >= INTERVALO_RECONNECT_S) {
+        ota_zigbee_tick();
+        verificar_rede();
+
+        // Último recurso, watchdog de reconexão: last_zcl_ok_s só é atualizado por
+        // resposta real do coordenador, não pelo "sucesso" de um rejoin
+        if (!ota_zigbee_active() && (uptime_s() - last_zcl_ok_s) >= INTERVALO_RECONNECT_S) {
             ESP_LOGE(TAG, ">>> REINICIANDO ESP");
             esp_restart();
         }
@@ -592,7 +621,22 @@ static void zigbee_on_network_ready(void)
 {
     rejoin_pending    = false;
     rejoin_backoff_ms = REJOIN_BACKOFF_MIN_MS;
+    link_falha_inicio_s = 0;
+    link_falha_ultima_s = 0;
+    rede_ok_neste_boot  = true;
     network_ok_feed();
+    ota_zigbee_on_network_ready();
+}
+
+// Registra uma falha ao transmitir/consultar o parent (contexto da stack Zigbee).
+static void link_falha_registra(void)
+{
+    uint32_t agora = MAX(uptime_s(), 1); // 0 significa "nenhuma"
+    if (link_falha_ultima_s == 0 || (agora - link_falha_ultima_s) > LINK_FALHA_INTERVALO_S) {
+        link_falha_inicio_s = agora; // começou uma sequência nova
+        ESP_LOGW(TAG, "Falha de comunicação com o parent");
+    }
+    link_falha_ultima_s = agora;
 }
 
 // Agenda uma nova tentativa de commissioning com backoff exponencial (1 s -> 5 min).
@@ -617,6 +661,53 @@ static void zigbee_retry_with_backoff(alarm_timer_arg_t mode)
     uint32_t delay_ms = rejoin_backoff_ms;
     rejoin_backoff_ms = MIN(rejoin_backoff_ms * 2, REJOIN_BACKOFF_MAX_MS);
     zigbee_schedule_retry(mode, delay_ms);
+}
+
+// Rejoin antecipado (ver LINK_FALHA_* e INTERVALO_REJOIN_S). Chamado pela adc_task a cada leitura.
+static void verificar_rede(void)
+{
+    // Antes do 1º join/rejoin deste boot quem insiste é o backoff do commissioning.
+    // Durante um OTA o próprio download prova que a rede está viva.
+    if (!zigbee_stack_ready || !rede_ok_neste_boot || ota_zigbee_active()) {
+        return;
+    }
+
+    esp_zigbee_lock_acquire(portMAX_DELAY);
+    uint32_t agora_s = uptime_s();
+
+    // Duração da sequência de falhas em curso (0 = o parent está respondendo)
+    uint32_t falhando_s = 0;
+    if (link_falha_ultima_s != 0 && (agora_s - link_falha_ultima_s) <= LINK_FALHA_INTERVALO_S) {
+        falhando_s = agora_s - link_falha_inicio_s;
+    }
+
+    if (recuperacao_inicio_s != 0 && recuperacao_ok_s == 0 && last_network_ok_s > recuperacao_inicio_s) {
+        recuperacao_ok_s = agora_s;
+    }
+
+    if (recuperacao_inicio_s == 0) {
+        bool link_caiu    = falhando_s >= LINK_FALHA_DURACAO_S;
+        bool sem_resposta = (agora_s - last_network_ok_s) >= INTERVALO_REJOIN_S;
+
+        if (link_caiu || sem_resposta) {
+            ESP_LOGW(TAG, "Rejoin antecipado: %s", link_caiu ? "parent não responde" : "sem ZCL Response");
+            recuperacao_inicio_s = agora_s;
+            recuperacao_ok_s     = 0;
+            if (!rejoin_pending) { // o PARENT_LOST pode ter agendado antes
+                zigbee_schedule_retry(EZB_BDB_MODE_INITIALIZATION, REJOIN_GRACE_MS);
+            }
+        }
+    } else if (recuperacao_ok_s != 0 && falhando_s < LINK_ESTAVEL_S / 2 && (agora_s - recuperacao_ok_s) >= LINK_ESTAVEL_S) {
+        // Só vale se o link ficou estável: a stack pode responder "sucesso" sem trocar de parent
+        ESP_LOGI(TAG, "Rede recuperada pelo rejoin");
+        recuperacao_inicio_s = 0;
+    } else if ((agora_s - recuperacao_inicio_s) >= REJOIN_LIMITE_S) {
+        // Reinicia no máximo uma vez por queda: no próximo boot rede_ok_neste_boot começa
+        // em false, e com a rede fora só o backoff (até 5 min) e o watchdog de 4h10 atuam.
+        ESP_LOGE(TAG, "Rejoin não resolveu em %d min: reiniciando ESP", REJOIN_LIMITE_S / 60);
+        esp_restart();
+    }
+    esp_zigbee_lock_release();
 }
 
 static bool esp_zigbee_app_signal_handler(const ezb_app_signal_t *app_signal)
@@ -680,12 +771,12 @@ static bool esp_zigbee_app_signal_handler(const ezb_app_signal_t *app_signal)
             zigbee_schedule_retry(EZB_BDB_MODE_INITIALIZATION, REJOIN_GRACE_MS);
         }
         break;
-    // Falhas de poll/envio ao parent (na 2.0.5, a cada falha). São transitórias e a stack
-    // se recupera sozinha quando o parent volta: apenas registra, sem rejoin nem leave.
+    // Falhas de poll/envio ao parent (na 2.0.5, a cada falha). Isoladas são transitórias;
+    // em sequência por 5 min disparam o rejoin antecipado (ver verificar_rede).
     case EZB_NWK_SIGNAL_NETWORK_STATUS: {
         const ezb_nwk_signal_network_status_params_t *params = ezb_app_signal_get_params(app_signal);
         if (params->status == EZB_NWK_NETWORK_STATUS_PARENT_LINK_FAILURE) {
-            ESP_LOGW(TAG, "Parent link failure (transitória)");
+            link_falha_registra();
         } else {
             ESP_LOGI(TAG, "NWK network status(0x%02x)", params->status);
         }
@@ -713,11 +804,16 @@ static bool esp_zigbee_app_signal_handler(const ezb_app_signal_t *app_signal)
 
 static void esp_zigbee_zcl_core_action_handler(ezb_zcl_core_action_callback_id_t callback_id, void *message)
 {
+    if (ota_zigbee_action_handler(callback_id, message)) {
+        zcl_ok_feed(); // o servidor OTA respondeu: a rede está viva
+        return;
+    }
+
     switch (callback_id) {
     case EZB_ZCL_CORE_DEFAULT_RSP_CB_ID: {
         ezb_zcl_cmd_default_rsp_message_t *default_rsp = (ezb_zcl_cmd_default_rsp_message_t *)message;
         ESP_LOGI(TAG, "Received ZCL Default Response with status(0x%02x)", default_rsp->in.status_code);
-        network_ok_feed();
+        zcl_ok_feed();
     } break;
     default:
         ESP_LOGW(TAG, "ZCL Core Action: ID(0x%04lx)", callback_id);
@@ -873,11 +969,13 @@ esp_err_t esp_zigbee_create_sleepy_metering_device(void)
     ezb_af_endpoint_add_cluster_desc(ep_desc, identify_desc);
     ezb_af_endpoint_add_cluster_desc(ep_desc, metering_desc);
     ezb_af_endpoint_add_cluster_desc(ep_desc, power_desc);
+    ESP_ERROR_CHECK(ota_zigbee_add_cluster(ep_desc));
 
     // ---------- Device ----------
     ezb_af_device_desc_t device_desc = ezb_af_create_device_desc();
     ezb_af_device_add_endpoint_desc(device_desc, ep_desc);
     ezb_af_device_desc_register(device_desc);
+    ota_zigbee_setup(HA_ENDPOINT);
 
     ezb_zcl_core_action_handler_register(esp_zigbee_zcl_core_action_handler);
 
@@ -1013,5 +1111,6 @@ void app_main(void)
 
     ESP_LOGI(TAG, "Start ESP Zigbee Stack");
     xTaskCreate(adc_task, "cny70_adc_task", 4096, NULL, 5, NULL);
-    xTaskCreate(esp_zigbee_stack_main_task, "Zigbee_main", 4096, NULL, 5, NULL);
+    // 8 KB: a gravação e a conferência do OTA rodam dentro desta task
+    xTaskCreate(esp_zigbee_stack_main_task, "Zigbee_main", 8192, NULL, 5, NULL);
 }

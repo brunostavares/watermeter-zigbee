@@ -1,6 +1,9 @@
 # Name,   Type, SubType, Offset,  Size,    Flags
+# Flash de 4 MB com duas partições de app (OTA). A nvs fica no mesmo lugar e tamanho de antes:
+# o total de litros e o pareamento Zigbee são preservados ao gravar pela USB (sem erase-flash).
 nvs,      data, nvs,     0x9000,  0x6000,
 otadata,  data, ota,     0xF000,  0x2000,
 phy_init, data, phy,     0x11000, 0x1000,
-factory,  app,  factory, 0x20000, 2M,
-zb_fct,   data, fat,     ,        1K,
+ota_0,    app,  ota_0,   0x20000, 0x1E0000,
+ota_1,    app,  ota_1,   0x200000, 0x1E0000,
+zb_fct,   data, fat,     0x3E0000, 1K,

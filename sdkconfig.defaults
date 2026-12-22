@@ -39,3 +39,20 @@ CONFIG_ESP_TASK_WDT_INIT=y
 CONFIG_ESP_TASK_WDT_PANIC=y
 CONFIG_ESP_TASK_WDT_TIMEOUT_S=60
 # end of Task Watchdog
+
+#
+# OTA: se o firmware novo reiniciar antes de entrar na rede, o bootloader volta ao anterior
+#
+CONFIG_BOOTLOADER_APP_ROLLBACK_ENABLE=y
+# end of OTA
+
+#
+# Produção: sem saída serial (app, bootloader e panic). Para depurar, comente este bloco e
+# rode `idf.py set-target esp32c6` para gerar o sdkconfig de novo.
+#
+CONFIG_ESP_CONSOLE_NONE=y
+CONFIG_ESP_CONSOLE_SECONDARY_NONE=y
+CONFIG_LOG_DEFAULT_LEVEL_NONE=y
+CONFIG_BOOTLOADER_LOG_LEVEL_NONE=y
+CONFIG_ESP_SYSTEM_PANIC_SILENT_REBOOT=y
+# end of Produção

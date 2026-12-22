@@ -486,7 +486,46 @@ idf.py -p COM9 flash monitor
 
 ---
 
+## 📦 OTA (firmware update over Zigbee)
+
+The **first** firmware with OTA must be flashed over USB, because the partition table and the
+bootloader change. Do **not** run `erase-flash`: the NVS stays in the same place, so the liter
+counter and the Zigbee pairing are kept. Run
+`idf.py set-target esp32c6` before building, so the old `sdkconfig` is regenerated with the new options
+(rollback). Afterwards, install the converter, restart Zigbee2MQTT and
+run **Interview** and **Reconfigure** on the device, so Zigbee2MQTT sees the OTA cluster.
+
+To publish a new version:
+
+1. Increase `WATERMETER_FW_VERSION` in `main/watermeter.h`.
+2. Run `idf.py build` and `python tools/gera_ota.py`.
+3. Copy `build/watermeter-XXXXXXXX.zigbee` to `zigbee2mqtt/data/ota/`.
+4. Publish to `zigbee2mqtt/bridge/request/device/ota_update/update`:
+
+```json
+{"id": "WaterMeter", "url": "ota/watermeter-00000002.zigbee", "default_maximum_data_size": 64, "image_block_response_delay": 50}
+```
+
+During the download the device polls its parent quickly and does not sleep. The new image is checked
+(SHA-256) before it is activated. If it restarts before joining the network, or does not join within
+30 minutes, the bootloader goes back to the previous firmware.
+
+## 🔁 Network recovery
+
+| Condition | Action |
+|---|---|
+| Parent does not answer for 5 min | Rejoin |
+| 2h15 without a ZCL response | Rejoin |
+| Rejoin did not work within 15 min | Restart (once per outage) |
+| 4h10 without a ZCL response | Restart |
+
+---
+
 ## 🖥️ Serial Monitor
+
+> [!NOTE]
+> The production build has no serial output. To debug, comment out the "Produção" block in
+> `sdkconfig.defaults` and run `idf.py set-target esp32c6` again.
 
 To open the ESP-IDF monitor:
 

@@ -1,6 +1,10 @@
 import {presets, access} from 'zigbee-herdsman-converters/lib/exposes';
 import * as reporting from 'zigbee-herdsman-converters/lib/reporting';
 
+// Atributo do fabricante com a tensão da bateria em mV (firmware: ATTR_BATTERY_MV_ID)
+const ATTR_BATTERY_MV = 0xF000;
+const WATERMETER_MANUF_CODE = 0x131B;
+
 function parseU48(value) {
     if (Array.isArray(value)) {
         const low = Number(value[0]) >>> 0;
@@ -40,8 +44,11 @@ const fzLocal = {
                 result.battery_low = msg.data.batteryPercentageRemaining < 10;
             }
 
-            if (msg.data.batteryVoltage !== undefined) {
-                result.voltage = msg.data.batteryVoltage * 100; // em mV
+            // Tensão em mV: atributo do fabricante 0xF000 (manuf 0x131B), resolução de 10 mV.
+            // (O BatteryVoltage padrão, em passos de 100 mV, não existe mais no firmware.)
+            const mv = msg.data[ATTR_BATTERY_MV] ?? msg.data[String(ATTR_BATTERY_MV)];
+            if (mv !== undefined) {
+                result.voltage = Number(mv); // em mV
             }
 
             return result;
@@ -56,6 +63,7 @@ export default {
     description: 'WaterMeter criado em ESP32C6 com detecção por sensor CNY70',
     fromZigbee: [fzLocal.water_metering, fzLocal.battery],
     toZigbee: [],
+    ota: true, // firmware pela rede Zigbee (exige firmware com o cluster OTA)
     exposes: [
         presets.numeric('water_consumed', access.STATE)
             .withUnit('m³')
@@ -98,14 +106,17 @@ export default {
             console.log('Reporting de porcentagem de bateria não suportado ou falhou:', e.message);
         }
         try {
+            // Tensão da bateria em mV (atributo do fabricante 0xF000, uint16).
+            // reportableChange 9: a stack só reporta variação MAIOR que o valor configurado;
+            // como o firmware arredonda para 10 mV, 9 faz reportar a cada passo de 10 mV.
             await endpoint.configureReporting('genPowerCfg', [{
-            attribute: 'batteryVoltage',
+            attribute: {ID: ATTR_BATTERY_MV, type: 0x21},
             minimumReportInterval: 10,
             maximumReportInterval: 21600, // 6 h
-            reportableChange: 1, // 1% de variação
-        }]);
+            reportableChange: 9,
+        }], {manufacturerCode: WATERMETER_MANUF_CODE});
             } catch (e) {
-            console.log('Reporting de Volts da bateria não suportado ou falhou:', e.message);
+            console.log('Reporting da tensão da bateria em mV falhou:', e.message);
         }
 
         try {
