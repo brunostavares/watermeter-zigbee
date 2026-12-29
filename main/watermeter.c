@@ -1,6 +1,7 @@
 #include <stdlib.h>
 
 #include "esp_check.h"
+#include "esp_system.h"
 #include "esp_err.h"
 #include "esp_log.h"
 
@@ -28,6 +29,7 @@
 
 #include "watermeter.h"
 #include "ota_zigbee.h"
+#include "reset_motivo.h"
 
 #include "driver/gpio.h"
 #include "freertos/FreeRTOS.h"
@@ -67,6 +69,10 @@
 //   ID 0xF000, tipo uint16 (0x21), manufacturer code 0x131B (watermeter.h). Arredondado para 10 mV.
 #define ATTR_BATTERY_MV_ID          0xF000
 #define BATTERY_MV_RESOLUCAO        10
+
+// Motivo do último reset (reset_motivo.h). Atributo do fabricante no cluster Metering:
+//   ID 0xF001, tipo enum8 (0x30), manufacturer code 0x131B.
+#define ATTR_RESET_MOTIVO_ID        0xF001
 
 // Limites do CNY70 (Histerese)
 #define ADC_TRUE_LIMIT          300
@@ -510,7 +516,7 @@ static void adc_task(void *pvParameters)
         // resposta real do coordenador, não pelo "sucesso" de um rejoin
         if (!ota_zigbee_active() && (uptime_s() - last_zcl_ok_s) >= INTERVALO_RECONNECT_S) {
             ESP_LOGE(TAG, ">>> REINICIANDO ESP");
-            esp_restart();
+            reset_motivo_restart(RESET_SEM_RESPOSTA);
         }
 
         uint32_t intervalo_ms = ((int32_t)(leitura_rapida_ate_s - agora_s) > 0)
@@ -612,7 +618,7 @@ static void esp_zigbee_alarm_bdb_commissioning(alarm_timer_arg_t arg)
         // na rede tenta o rejoin automaticamente na inicialização.
         ESP_LOGE(TAG, "BDB commissioning(mode 0x%02x) recusado (0x%04x): reiniciando ESP",
                  (unsigned)arg, (unsigned)ret);
-        esp_restart();
+        reset_motivo_restart(RESET_COMMISSIONING);
     }
 }
 
@@ -626,6 +632,12 @@ static void zigbee_on_network_ready(void)
     rede_ok_neste_boot  = true;
     network_ok_feed();
     ota_zigbee_on_network_ready();
+
+    // Publica o motivo do último reset. O atributo nasce em 0 (desconhecido) e só recebe o
+    // valor aqui, com a rede pronta: a mudança dispara o report. Sem lock: contexto da stack.
+    uint8_t motivo = reset_motivo_get();
+    ezb_zcl_set_attr_value(HA_ENDPOINT, EZB_ZCL_CLUSTER_ID_METERING, EZB_ZCL_CLUSTER_SERVER, ATTR_RESET_MOTIVO_ID,
+                           WATERMETER_MANUF_CODE, &motivo, false);
 }
 
 // Registra uma falha ao transmitir/consultar o parent (contexto da stack Zigbee).
@@ -651,7 +663,7 @@ static void zigbee_schedule_retry(alarm_timer_arg_t mode, uint32_t delay_ms)
 
     if (alarm_timer_schedule(esp_zigbee_alarm_bdb_commissioning, mode, delay_ms) != ESP_OK) {
         ESP_LOGE(TAG, "Falha ao agendar o retry: reiniciando ESP");
-        esp_restart();
+        reset_motivo_restart(RESET_SEM_MEMORIA);
     }
 }
 
@@ -705,7 +717,7 @@ static void verificar_rede(void)
         // Reinicia no máximo uma vez por queda: no próximo boot rede_ok_neste_boot começa
         // em false, e com a rede fora só o backoff (até 5 min) e o watchdog de 4h10 atuam.
         ESP_LOGE(TAG, "Rejoin não resolveu em %d min: reiniciando ESP", REJOIN_LIMITE_S / 60);
-        esp_restart();
+        reset_motivo_restart(RESET_REJOIN_FALHOU);
     }
     esp_zigbee_lock_release();
 }
@@ -956,6 +968,20 @@ esp_err_t esp_zigbee_create_sleepy_metering_device(void)
         ESP_LOGE(TAG, "Falha ao adicionar o atributo de bateria em mV: 0x%04x", (unsigned)mv_ret);
     }
 
+    // MOTIVO DO ÚLTIMO RESET (atributo do fabricante, reportável)
+    uint8_t reset_motivo_init_val = ESP_RST_UNKNOWN;
+    ezb_err_t reset_ret = ezb_zcl_cluster_desc_add_manuf_attr(
+        metering_desc,
+        ATTR_RESET_MOTIVO_ID,
+        EZB_ZCL_ATTR_TYPE_ENUM8,
+        EZB_ZCL_ATTR_ACCESS_READ | EZB_ZCL_ATTR_ACCESS_REPORTING,
+        WATERMETER_MANUF_CODE,
+        &reset_motivo_init_val
+    );
+    if (reset_ret != EZB_ERR_NONE) {
+        ESP_LOGE(TAG, "Falha ao adicionar o atributo do motivo do reset: 0x%04x", (unsigned)reset_ret);
+    }
+
     // ---------- Endpoint ----------
     ezb_af_ep_config_t ep_config = {
         .ep_id              = HA_ENDPOINT,
@@ -1085,6 +1111,7 @@ static void esp_zigbee_stack_main_task(void *pvParameters)
 
 void app_main(void)
 {
+    reset_motivo_init();
     rf_antenna_external_init();
 
     esp_err_t ret = nvs_flash_init();

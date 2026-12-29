@@ -15,7 +15,7 @@
 
 // Identificação do firmware para o OTA. AUMENTE a versão a cada firmware publicado:
 // o Zigbee2MQTT só oferece a atualização se a versão do arquivo for maior que a do device.
-#define WATERMETER_FW_VERSION      0x00000001
+#define WATERMETER_FW_VERSION      0x00000002
 #define WATERMETER_OTA_IMAGE_TYPE  0x574D   // "WM"
 #define WATERMETER_MANUF_CODE      0x131B   // Espressif
 

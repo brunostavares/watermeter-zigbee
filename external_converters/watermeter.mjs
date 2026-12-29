@@ -5,6 +5,33 @@ import * as reporting from 'zigbee-herdsman-converters/lib/reporting';
 const ATTR_BATTERY_MV = 0xF000;
 const WATERMETER_MANUF_CODE = 0x131B;
 
+// Motivo do último reset (firmware: ATTR_RESET_MOTIVO_ID e main/reset_motivo.h)
+const ATTR_RESET_MOTIVO = 0xF001;
+const RESET_MOTIVOS = {
+    0: 'desconhecido',
+    1: 'energia_ligada',
+    2: 'pino_externo',
+    3: 'software',
+    4: 'erro_fatal',
+    5: 'watchdog_interrupcao',
+    6: 'watchdog_tarefa',
+    7: 'watchdog_outro',
+    8: 'deep_sleep',
+    9: 'queda_de_tensao',
+    10: 'sdio',
+    11: 'usb',
+    12: 'jtag',
+    13: 'erro_efuse',
+    14: 'falha_na_alimentacao',
+    15: 'cpu_travada',
+    128: 'rejoin_falhou',
+    129: 'sem_resposta_da_rede',
+    130: 'zigbee_recusou_rejoin',
+    131: 'sem_memoria',
+    132: 'atualizacao_ota',
+    133: 'ota_desfeita',
+};
+
 function parseU48(value) {
     if (Array.isArray(value)) {
         const low = Number(value[0]) >>> 0;
@@ -29,6 +56,10 @@ const fzLocal = {
             }
             if (msg.data.hoursInOperation !== undefined) {
                 result.hours_in_operation = msg.data.hoursInOperation;
+            }
+            const motivo = msg.data[ATTR_RESET_MOTIVO] ?? msg.data[String(ATTR_RESET_MOTIVO)];
+            if (motivo !== undefined) {
+                result.reset_reason = RESET_MOTIVOS[Number(motivo)] ?? 'desconhecido';
             }
             return result;
         },
@@ -74,6 +105,8 @@ export default {
         presets.numeric('hours_in_operation', access.STATE)
             .withUnit('h')
             .withDescription('Horas em operação'),
+        presets.enum('reset_reason', access.STATE, Object.values(RESET_MOTIVOS))
+            .withDescription('Motivo do último reset'),
         presets.battery(),
         presets.battery_low(),
         presets.battery_voltage(),
@@ -117,6 +150,19 @@ export default {
         }], {manufacturerCode: WATERMETER_MANUF_CODE});
             } catch (e) {
             console.log('Reporting da tensão da bateria em mV falhou:', e.message);
+        }
+
+        try {
+            // Motivo do último reset (enum8 do fabricante): reporta quando muda
+            await endpoint.configureReporting('seMetering', [{
+            attribute: {ID: ATTR_RESET_MOTIVO, type: 0x30},
+            minimumReportInterval: 10,
+            maximumReportInterval: 21600, // 6 h
+            reportableChange: 0,
+        }], {manufacturerCode: WATERMETER_MANUF_CODE});
+            await endpoint.read('seMetering', [ATTR_RESET_MOTIVO], {manufacturerCode: WATERMETER_MANUF_CODE});
+            } catch (e) {
+            console.log('Motivo do reset não suportado ou falhou:', e.message);
         }
 
         try {
