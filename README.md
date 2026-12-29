@@ -521,8 +521,8 @@ To publish a new version:
 ```
 
 During the download the device polls its parent quickly and does not sleep. The new image is checked
-(SHA-256) before it is activated. If it restarts before joining the network, or does not join within
-30 minutes, the bootloader goes back to the previous firmware.
+(SHA-256) before it is activated. If it restarts before completing 10 minutes on the network, or does not
+join within 30 minutes, the bootloader goes back to the previous firmware.
 
 Zigbee2MQTT needs `external_extensions/watermeter_ota.mjs` (copy it to `zigbee2mqtt/data/external_extensions/`
 and set `IEEE` to your device's address, otherwise it does nothing).
@@ -534,6 +534,18 @@ extension drops duplicated requests and answers in order. Version 2 took about 3
 Manufacturer attribute `0xF001` (enum8, code `0x131B`) in the Metering cluster, exposed as `reset_reason`.
 Values 0-15 come from the chip (`esp_reset_reason_t`); 0x80 and above are restarts requested by the
 firmware (`main/reset_motivo.h`). Keep that file and the converter in sync.
+
+## 😴 Time asleep
+
+Manufacturer attributes in the Metering cluster (uint16, code `0x131B`, hundredths of a percent), measured
+between two updates at least 15 minutes apart (`main/sono.c`):
+
+| Attribute | Exposed as | Meaning |
+|---|---|---|
+| `0xF002` | `sleep_time` | Time in Light Sleep |
+| `0xF003` | `eco_sleep_time` | Time in Light Sleep with the peripherals powered down (about 35 µA instead of 180 µA) |
+
+Both should be close to 100% and to each other. This is still Light Sleep, not the chip's Deep-sleep mode.
 
 ## 🔁 Network recovery
 

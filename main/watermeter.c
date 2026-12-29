@@ -10,11 +10,6 @@
 #include "esp_sleep.h"
 #endif
 
-#if CONFIG_ESP_SLEEP_DEBUG
-#include "esp_private/esp_pmu.h"
-#include "esp_private/esp_sleep_internal.h"
-#endif
-
 #if SOC_RTCIO_INPUT_OUTPUT_SUPPORTED
 #include "driver/rtc_io.h"
 #endif
@@ -30,6 +25,7 @@
 #include "watermeter.h"
 #include "ota_zigbee.h"
 #include "reset_motivo.h"
+#include "sono.h"
 
 #include "driver/gpio.h"
 #include "freertos/FreeRTOS.h"
@@ -73,6 +69,12 @@
 // Motivo do último reset (reset_motivo.h). Atributo do fabricante no cluster Metering:
 //   ID 0xF001, tipo enum8 (0x30), manufacturer code 0x131B.
 #define ATTR_RESET_MOTIVO_ID        0xF001
+
+// Tempo em light sleep (sono.h), em centésimos de %. Atributos do fabricante no cluster Metering:
+//   uint16 (0x21), manufacturer code 0x131B. Medidos na janela entre dois envios (mínimo 15 min).
+#define ATTR_SONO_ID                0xF002  // total
+#define ATTR_SONO_PROFUNDO_ID       0xF003  // com os periféricos desligados
+#define SONO_JANELA_MIN_S           (15 * 60)
 
 // Limites do CNY70 (Histerese)
 #define ADC_TRUE_LIMIT          300
@@ -477,10 +479,6 @@ static void adc_task(void *pvParameters)
         esp_task_wdt_reset();
         int raw = 0;
 
-    #if CONFIG_ESP_SLEEP_DEBUG
-        esp_pm_dump_locks(stdout);
-    #endif /* CONFIG_ESP_SLEEP_DEBUG */
-
         // 1. Abre o ADC antes de acender o LED, para o LED ficar aceso o mínimo possível
         esp_err_t ret = adc_abre();
         if (ret == ESP_OK) {
@@ -581,6 +579,9 @@ static void report_zigbee_measurement(uint64_t current_volume)
     bool battery_ok = read_battery(&battery_raw, &battery_mv);
     ESP_LOGI(TAG, "Bateria: raw=%d | %d mV", battery_raw, battery_mv);
 
+    uint16_t sono_total = 0, sono_profundo = 0;
+    bool sono_ok = sono_mede(SONO_JANELA_MIN_S, &sono_total, &sono_profundo);
+
     esp_zigbee_lock_acquire(portMAX_DELAY);
 
     // CURRENT_SUMMATION_DELIVERED
@@ -634,6 +635,13 @@ static void report_zigbee_measurement(uint64_t current_volume)
         ESP_LOGI(TAG, "Bateria percent: %d", bat_percentage);
     }
 
+    if (sono_ok) {
+        ezb_zcl_set_attr_value(HA_ENDPOINT, EZB_ZCL_CLUSTER_ID_METERING, EZB_ZCL_CLUSTER_SERVER, ATTR_SONO_ID,
+                               WATERMETER_MANUF_CODE, &sono_total, false);
+        ezb_zcl_set_attr_value(HA_ENDPOINT, EZB_ZCL_CLUSTER_ID_METERING, EZB_ZCL_CLUSTER_SERVER,
+                               ATTR_SONO_PROFUNDO_ID, WATERMETER_MANUF_CODE, &sono_profundo, false);
+    }
+
     last_heartbeat_s = uptime_s(); // reinicia a contagem do heartbeat a cada envio
     esp_zigbee_lock_release();
     ESP_LOGI(TAG, "Reporte enviado ao Z2M");
@@ -669,6 +677,7 @@ static void zigbee_on_network_ready(void)
     rede_ok_neste_boot  = true;
     network_ok_feed();
     ota_zigbee_on_network_ready();
+    sono_reinicia(); // a busca pela rede não conta na medição
 
     // Publica o motivo do último reset. O atributo nasce em 0 (desconhecido) e só recebe o
     // valor aqui, com a rede pronta: a mudança dispara o report. Sem lock: contexto da stack.
@@ -1019,6 +1028,17 @@ esp_err_t esp_zigbee_create_sleepy_metering_device(void)
         ESP_LOGE(TAG, "Falha ao adicionar o atributo do motivo do reset: 0x%04x", (unsigned)reset_ret);
     }
 
+    // TEMPO EM LIGHT SLEEP (atributos do fabricante, reportáveis)
+    const uint16_t sono_ids[] = {ATTR_SONO_ID, ATTR_SONO_PROFUNDO_ID};
+    for (int i = 0; i < 2; i++) {
+        uint16_t sono_init_val = SONO_SEM_DADOS;
+        if (ezb_zcl_cluster_desc_add_manuf_attr(metering_desc, sono_ids[i], EZB_ZCL_ATTR_TYPE_UINT16,
+                                                EZB_ZCL_ATTR_ACCESS_READ | EZB_ZCL_ATTR_ACCESS_REPORTING,
+                                                WATERMETER_MANUF_CODE, &sono_init_val) != EZB_ERR_NONE) {
+            ESP_LOGE(TAG, "Falha ao adicionar o atributo de sono 0x%04x", sono_ids[i]);
+        }
+    }
+
     // ---------- Endpoint ----------
     ezb_af_ep_config_t ep_config = {
         .ep_id              = HA_ENDPOINT,
@@ -1056,45 +1076,7 @@ esp_err_t esp_zigbee_setup_commissioning(void)
     return ESP_OK;
 }
 
-#if CONFIG_PM_LIGHT_SLEEP_CALLBACKS
-esp_err_t esp_pm_entry_light_sleep_cb(int64_t sleep_time_us, void *arg)
-{
-    ESP_EARLY_LOGI(TAG, "Enter Light Sleep");
-    return ESP_OK;
-}
-
-esp_err_t esp_pm_exit_light_sleep_cb(int64_t sleep_time_us, void *arg)
-{
-    ESP_EARLY_LOGI(TAG, "Exit Light Sleep");
-    return ESP_OK;
-}
-
-esp_pm_sleep_cbs_register_config_t s_sleep_cbs_config = {
-    .enter_cb          = esp_pm_entry_light_sleep_cb,
-    .exit_cb           = esp_pm_exit_light_sleep_cb,
-    .enter_cb_user_arg = NULL,
-    .exit_cb_user_arg  = NULL,
-    .enter_cb_prior    = 0,
-    .exit_cb_prior     = 0,
-};
-#endif /* CONFIG_PM_LIGHT_SLEEP_CALLBACKS */
-
 #ifdef CONFIG_PM_ENABLE
-
-#if CONFIG_ESP_SLEEP_DEBUG
-static esp_sleep_context_t s_sleep_ctx;
-static TimerHandle_t       s_sleep_debug_timer;
-
-static void sleep_debug_timer_cb(TimerHandle_t xTimer)
-{
-    assert(xTimer);
-
-    ESP_EARLY_LOGI(TAG, "sleep_flags 0x%08lx, trigger: 0x%08lx", s_sleep_ctx.sleep_flags, s_sleep_ctx.wakeup_triggers);
-    ESP_EARLY_LOGI(TAG, "PMU_SLEEP_PD_TOP: %s", (s_sleep_ctx.sleep_flags & PMU_SLEEP_PD_TOP) ? "True" : "False");
-    ESP_EARLY_LOGI(TAG, "PMU_SLEEP_PD_MODEM: %s", (s_sleep_ctx.sleep_flags & PMU_SLEEP_PD_MODEM) ? "True" : "False");
-    ESP_EARLY_LOGI(TAG, "Wakeup source: 0x%04x", esp_sleep_get_wakeup_causes());
-}
-#endif /* CONFIG_ESP_SLEEP_DEBUG */
 
 static esp_err_t esp_pm_light_sleep_config(void)
 {
@@ -1110,16 +1092,6 @@ static esp_err_t esp_pm_light_sleep_config(void)
     
 #endif /* CONFIG_FREERTOS_USE_TICKLESS_IDLE */
 
-#if CONFIG_ESP_SLEEP_DEBUG
-    esp_sleep_set_sleep_context(&s_sleep_ctx);
-    esp_log_level_set(TAG, ESP_LOG_DEBUG);
-    s_sleep_debug_timer = xTimerCreate("Sleep_xTimer", pdMS_TO_TICKS(20000), pdTRUE, NULL, sleep_debug_timer_cb);
-    xTimerStart(s_sleep_debug_timer, 0);
-#endif /* CONFIG_ESP_SLEEP_DEBUG */
-
-#if CONFIG_PM_LIGHT_SLEEP_CALLBACKS
-    rc == ESP_OK ? esp_pm_light_sleep_register_cbs(&s_sleep_cbs_config) : rc;
-#endif /* CONFIG_PM_LIGHT_SLEEP_CALLBACKS */
     return rc;
 }
 #endif /* CONFIG_PM_ENABLE */
@@ -1170,6 +1142,10 @@ void app_main(void)
     adc_init();
 
 #ifdef CONFIG_PM_ENABLE
+    // Só diagnóstico: se falhar, o atributo mostra 0% e o medidor segue funcionando
+    if (sono_init() != ESP_OK) {
+        ESP_LOGW(TAG, "Medição do tempo de sono indisponível");
+    }
     ESP_ERROR_CHECK(esp_pm_light_sleep_config());
 #endif
 
