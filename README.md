@@ -126,6 +126,12 @@ Each detected rotation adds **10 liters** to the accumulated volume.
 
 The CNY70 is read through the ESP32-C6 ADC.
 
+### Schematic
+
+![Schematic](hardware/diagrama-eletrico.png)
+
+PDF, SVG and the generator script are in [`hardware/`](hardware/).
+
 ---
 
 ## 📐 Measurement
