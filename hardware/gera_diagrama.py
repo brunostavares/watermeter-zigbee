@@ -2,12 +2,12 @@
 """Gera o diagrama elétrico do WaterMeter (PDF, PNG e SVG).
 
 Uso: pip install schemdraw matplotlib && python3 gera_diagrama.py
-Texto laranja = item ainda não confirmado na montagem.
+Ligações confirmadas pelo autor da montagem em 2026-12-29.
 """
 import schemdraw
 import schemdraw.elements as elm
 
-Q = '#c2410c'  # a confirmar
+Q = '#c2410c'  # pontos de atenção
 D = schemdraw.Drawing(show=False)
 D.config(unit=2.5, fontsize=12, lw=1.6, font='DejaVu Sans')
 
@@ -68,6 +68,9 @@ txt((12, 9.5), 'GND', al='center')
 fio((12, 9.2), (12, 4)); gnd((12, 4))
 fio((14.1, 10.2), (14.6, 10.2)); txt((14.7, 10.2), 'nível\nalto', 10)
 
+fio((9.4, 10.2), (9.9, 10.2)); D.add(elm.NoConnect().at((9.4, 10.2)))
+txt((10.05, 10.2), 'EN'); txt((9.4, 10.75), 'solto', 10, al='center')
+
 # ---- Saída do regulador -> pino 3V3 do XIAO (confirmado em 2026-12-29)
 fio((14.1, 12), (18.2, 12)); ponto((16.2, 12)); fio((16.2, 12), (16.2, 13)); v33((16.2, 13))
 
@@ -109,12 +112,12 @@ txt((0, 1.1), 'Funcionamento\n'
     '• Todos os GND são o mesmo ponto; +3V3 é a saída do TPS63070.\n'
     '• VBAT_SENSE = tensão da bateria ÷ 2 (o firmware multiplica por 2).\n'
     '• Volta contada quando o ADC de D0 cai abaixo de 300 (rearma acima de 1000).', 10)
-txt((14.2, 1.1), 'A confirmar na montagem\n'
-    '1. Capacitores, chave liga/desliga, proteção e carregador: não informados.\n'
-    '2. Pino EN do TPS63070 (não desenhado).\n'
-    '3. R1 e R2: dois resistores de 100 kΩ?', 10, Q)
+txt((14.2, 1.1), 'Pontos de atenção\n'
+    '• Sem capacitores externos, chave, proteção ou carregador.\n'
+    '• EN solto: o datasheet pede EN ligado; conferir pull-up no módulo.\n'
+    '• Desconectar as baterias antes de ligar o USB do XIAO.', 10, Q)
 txt((27.6, 1.1), 'WaterMeter Zigbee: diagrama elétrico\n'
-    'Rev. B (preliminar) · 2026-12-29\n'
+    'Rev. C · 2026-12-29\n'
     'Pinos conforme firmware v3 (main/watermeter.c)\n'
     'CNY70: letras de função, não números de pino', 10)
 

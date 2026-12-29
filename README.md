@@ -130,7 +130,7 @@ The CNY70 is read through the ESP32-C6 ADC.
 
 ![Schematic](hardware/diagrama-eletrico.png)
 
-Preliminary: the items in orange are not confirmed yet. PDF, SVG and the generator script are in [`hardware/`](hardware/).
+PDF, SVG and the generator script are in [`hardware/`](hardware/).
 
 ---
 
