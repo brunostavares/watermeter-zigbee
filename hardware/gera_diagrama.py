@@ -2,7 +2,7 @@
 """Gera o diagrama elétrico do WaterMeter (PDF, PNG e SVG).
 
 Uso: pip install schemdraw matplotlib && python3 gera_diagrama.py
-Tracejado laranja = ligação ainda não confirmada na montagem.
+Texto laranja = item ainda não confirmado na montagem.
 """
 import schemdraw
 import schemdraw.elements as elm
@@ -68,19 +68,13 @@ txt((12, 9.5), 'GND', al='center')
 fio((12, 9.2), (12, 4)); gnd((12, 4))
 fio((14.1, 10.2), (14.6, 10.2)); txt((14.7, 10.2), 'nível\nalto', 10)
 
-# ---- Entrada no XIAO: não confirmada
-fio((14.1, 12), (15.4, 12)); txt((14.2, 12.4), '3,3 V', 10)
-D.add(elm.Line().at((15.4, 12)).to((16.2, 12)).color(Q).linestyle('--'))
-caixa((16.2, 11.6), (17, 12.4), Q); txt((16.6, 12), '?', 14, Q, 'center')
-fio((17, 12), (18.2, 12), color=Q)
-fio((17.6, 12), (17.6, 10), color=Q)
-fio((17.6, 11), (18.2, 11), color=Q); fio((17.6, 10), (18.2, 10), color=Q)
-txt((16.4, 13.1), 'A CONFIRMAR 1:\nvai a só um destes pinos', 10, Q, 'center')
+# ---- Saída do regulador -> pino 3V3 do XIAO (confirmado em 2026-12-29)
+fio((14.1, 12), (18.2, 12)); ponto((16.2, 12)); fio((16.2, 12), (16.2, 13)); v33((16.2, 13))
 
 # ---- XIAO
 caixa((19, 3.2), (24.6, 13))
 txt((21.8, 14), 'U2 · Seeed XIAO ESP32-C6', 12, al='center')
-for y, n in ((12, '5V'), (11, 'BAT+'), (10, '3V3'), (7.6, 'D2 / GPIO2'), (4.6, 'GND')):
+for y, n in ((12, '3V3'), (7.6, 'D2 / GPIO2'), (4.6, 'GND')):
     fio((18.2, y), (19, y)); txt((19.15, y), n)
 fio((17.9, 7.6), (18.2, 7.6)); txt((17.7, 7.65), 'VBAT_SENSE', 11, al='right')
 fio((18.2, 4.6), (18.2, 4)); gnd((18.2, 4))
@@ -112,15 +106,15 @@ txt((25.6, 4.05), 'LED_IR (0 = aceso)', 10)
 # ---- Rodapé
 fio((0, 2.6), (35.4, 2.6))
 txt((0, 1.1), 'Funcionamento\n'
-    '• Todos os GND são o mesmo ponto; +3V3 é a linha de 3,3 V do circuito.\n'
+    '• Todos os GND são o mesmo ponto; +3V3 é a saída do TPS63070.\n'
     '• VBAT_SENSE = tensão da bateria ÷ 2 (o firmware multiplica por 2).\n'
     '• Volta contada quando o ADC de D0 cai abaixo de 300 (rearma acima de 1000).', 10)
 txt((14.2, 1.1), 'A confirmar na montagem\n'
-    '1. Pino do XIAO que recebe os 3,3 V do TPS63070.\n'
-    '2. Capacitores, chave liga/desliga, proteção e carregador: não informados.\n'
-    '3. Pino EN do TPS63070 (não desenhado). 4. R1 e R2: dois resistores de 100 kΩ?', 10, Q)
+    '1. Capacitores, chave liga/desliga, proteção e carregador: não informados.\n'
+    '2. Pino EN do TPS63070 (não desenhado).\n'
+    '3. R1 e R2: dois resistores de 100 kΩ?', 10, Q)
 txt((27.6, 1.1), 'WaterMeter Zigbee: diagrama elétrico\n'
-    'Rev. A (preliminar) · 2026-12-29\n'
+    'Rev. B (preliminar) · 2026-12-29\n'
     'Pinos conforme firmware v3 (main/watermeter.c)\n'
     'CNY70: letras de função, não números de pino', 10)
 
