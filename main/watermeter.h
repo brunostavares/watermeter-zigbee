@@ -15,9 +15,14 @@
 
 // Identificação do firmware para o OTA. AUMENTE a versão a cada firmware publicado:
 // o Zigbee2MQTT só oferece a atualização se a versão do arquivo for maior que a do device.
-#define WATERMETER_FW_VERSION      0x00000002
+#define WATERMETER_FW_VERSION      0x00000003
 #define WATERMETER_OTA_IMAGE_TYPE  0x574D   // "WM"
 #define WATERMETER_MANUF_CODE      0x131B   // Espressif
+
+// Intervalo entre as consultas ao parent (poll). Cada uma liga o rádio, então é um dos maiores
+// gastos em repouso. O parent guarda as mensagens por cerca de 7,68 s: acima disso, comandos do
+// Z2M (interview, reconfigure, aviso de OTA) começam a se perder.
+#define ZED_KEEP_ALIVE_MS          7000
 
 #define ESP_ZIGBEE_ZED_CONFIG()                         \
     {                                                   \
@@ -25,7 +30,7 @@
         .install_code_policy = false,                   \
         .zed_config = {                                 \
             .ed_timeout = EZB_NWK_ED_TIMEOUT_64MIN,     \
-            .keep_alive = 5000,                        \
+            .keep_alive = ZED_KEEP_ALIVE_MS,            \
         },                                              \
     }
 

@@ -372,6 +372,17 @@ Once the connection process is completed, the power-management lock can be relea
 
 The goal is to minimize power consumption while maintaining reliable Zigbee communication and periodic sensor measurement.
 
+What drives the idle current:
+
+| Item | Setting | Notes |
+|---|---|---|
+| Light Sleep floor | ADC unit open only during a reading | While an ADC oneshot unit exists, ESP-IDF 5.4 keeps the TOP and MODEM power domains on during Light Sleep. The ESP32-C6 datasheet lists 180 µA with peripherals powered and 35 µA with them off |
+| Parent poll | `ZED_KEEP_ALIVE_MS` = 7 s | Keep it below about 7.68 s, the time a parent holds messages for a sleeping device. Change `LINK_FALHA_INTERVALO_S` along with it |
+| Sensor sampling | 10 s / 5 s | Not a battery-only setting: a longer interval can miss rotations |
+
+To compare firmware versions, use the slope of `voltage` in Home Assistant over several days. The battery
+percentage stays near 100% until about 3.8 V, so it hides the first half of the discharge.
+
 ---
 
 ## 💾 Data Persistence

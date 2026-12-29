@@ -98,7 +98,8 @@
 //  2. 2h15 sem ZCL Response, mesmo sem falhas          => rejoin (rede de segurança: sem
 //     consumo o device só fala a cada ~2 h)
 //  3. Rejoin não resolveu em 15 min                    => reinicia o ESP (rejoin limpo no boot)
-#define LINK_FALHA_INTERVALO_S  12              // falhas com até 12 s entre si = mesma sequência (poll a cada 5 s)
+#define LINK_FALHA_INTERVALO_S  16              // falhas com até 16 s entre si = mesma sequência (poll a cada 7 s:
+                                                // tolera um poll sem aviso; mude junto com ZED_KEEP_ALIVE_MS)
 #define LINK_FALHA_DURACAO_S    (5 * 60)
 #define INTERVALO_REJOIN_S      (2 * 3600 + 900)
 #define REJOIN_LIMITE_S         (15 * 60)
@@ -117,7 +118,7 @@
 #define RF_SWITCH_ENABLE_GPIO   GPIO_NUM_3
 #define RF_ANT_SELECT_GPIO      GPIO_NUM_14
 
-static adc_oneshot_unit_handle_t adc_handle;
+static adc_oneshot_unit_handle_t adc_handle = NULL; // só existe durante uma leitura (ver adc_abre)
 static adc_cali_handle_t adc_cali_battery = NULL; // NULL = sem calibração disponível
 
 // ============================================================ //
@@ -362,19 +363,49 @@ static void cny70_led_init(void)
     ESP_LOGI(TAG, "LED IR (GPIO1/D1) configurado.");
 }
 
-static void adc_init(void)
+// Libera o ADC. Enquanto a unidade existe, o driver do ESP-IDF 5.4 mantém ligados os domínios
+// TOP e MODEM durante o light sleep, o que anula o CONFIG_PM_POWER_DOWN_PERIPHERAL_IN_LIGHT_SLEEP
+// (datasheet do ESP32-C6: 180 uA em vez de 35 uA). Por isso ela é criada e apagada a cada leitura.
+static void adc_fecha(void)
+{
+    if (adc_handle != NULL) {
+        adc_oneshot_del_unit(adc_handle);
+        adc_handle = NULL;
+    }
+}
+
+// Cria a unidade do ADC e configura os canais. Sempre feche com adc_fecha() antes de dormir.
+// Usado só no boot e pela adc_task, nunca ao mesmo tempo: não precisa de lock.
+static esp_err_t adc_abre(void)
 {
     adc_oneshot_unit_init_cfg_t init_config = {
         .unit_id = ADC_UNIT_USED
     };
-    ESP_ERROR_CHECK(adc_oneshot_new_unit(&init_config, &adc_handle));
+    esp_err_t ret = adc_oneshot_new_unit(&init_config, &adc_handle);
+    if (ret != ESP_OK) {
+        adc_handle = NULL;
+        return ret;
+    }
 
     adc_oneshot_chan_cfg_t config = {
         .bitwidth = ADC_BITWIDTH_DEFAULT,
         .atten = ADC_ATTEN_DB_12
     };
-    ESP_ERROR_CHECK(adc_oneshot_config_channel(adc_handle, CNY70_ADC_CHANNEL, &config));
-    ESP_ERROR_CHECK(adc_oneshot_config_channel(adc_handle, BATTERY_ADC_CHANNEL, &config));
+    ret = adc_oneshot_config_channel(adc_handle, CNY70_ADC_CHANNEL, &config);
+    if (ret == ESP_OK) {
+        ret = adc_oneshot_config_channel(adc_handle, BATTERY_ADC_CHANNEL, &config);
+    }
+    if (ret != ESP_OK) {
+        adc_fecha();
+    }
+    return ret;
+}
+
+static void adc_init(void)
+{
+    // Confere a configuração uma vez no boot; as leituras abrem e fecham o ADC sozinhas
+    ESP_ERROR_CHECK(adc_abre());
+    adc_fecha();
     ESP_LOGI(TAG, "ADC configurado: GPIO0 (CNY70) + GPIO2 (bateria)");
 
     // Calibração (curve fitting, eFuse de fábrica) para converter a leitura da bateria em mV.
@@ -398,6 +429,11 @@ static bool read_battery(int *raw_avg, int *mv_battery)
 {
     int sum = 0, n = 0;
 
+    esp_err_t ret = adc_abre();
+    if (ret != ESP_OK) {
+        ESP_LOGE(TAG, "Falha ao abrir o ADC para a bateria: %s", esp_err_to_name(ret));
+        return false;
+    }
     for (int i = 0; i < BATTERY_ADC_SAMPLES; i++) {
         int raw = 0;
         if (adc_oneshot_read(adc_handle, BATTERY_ADC_CHANNEL, &raw) == ESP_OK) {
@@ -405,6 +441,7 @@ static bool read_battery(int *raw_avg, int *mv_battery)
             n++;
         }
     }
+    adc_fecha();
     if (n == 0) {
         ESP_LOGE(TAG, "Falha em todas as leituras do ADC da bateria");
         return false;
@@ -444,20 +481,20 @@ static void adc_task(void *pvParameters)
         esp_pm_dump_locks(stdout);
     #endif /* CONFIG_ESP_SLEEP_DEBUG */
 
-        // 1. Liga o LED IR (GPIO1 LOW)
-        gpio_set_level(CNY70_LED_GPIO, 0);
+        // 1. Abre o ADC antes de acender o LED, para o LED ficar aceso o mínimo possível
+        esp_err_t ret = adc_abre();
+        if (ret == ESP_OK) {
+            // 2. Liga o LED IR (GPIO1 LOW) e espera a emissão estabilizar
+            gpio_set_level(CNY70_LED_GPIO, 0);
+            esp_rom_delay_us(LED_ESTABILIZACAO_US);
 
-        //esp_pm_dump_locks(stdout);
+            // 3. Efetua a leitura do ADC
+            ret = adc_oneshot_read(adc_handle, CNY70_ADC_CHANNEL, &raw);
 
-        // 2. Aguarda estabilizar a emissão (20ms)
-        esp_rom_delay_us(LED_ESTABILIZACAO_US);
-        //vTaskDelay(pdMS_TO_TICKS(LED_ESTABILIZACAO_MS));
-
-        // 3. Efetua a leitura do ADC
-        esp_err_t ret = adc_oneshot_read(adc_handle, CNY70_ADC_CHANNEL, &raw);
-
-        // 4. Desliga o LED IR imediatamente (GPIO1 HIGH)
-        gpio_set_level(CNY70_LED_GPIO, 1);
+            // 4. Desliga o LED IR imediatamente (GPIO1 HIGH) e libera o ADC para o light sleep
+            gpio_set_level(CNY70_LED_GPIO, 1);
+            adc_fecha();
+        }
 
         if (ret == ESP_OK) {
             adc_raw = raw;

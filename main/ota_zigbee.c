@@ -26,7 +26,7 @@ static const char *TAG = "OTA";
 #define OTA_BLOCO_TIMEOUT_MS     10000
 
 // Durante o download o device consulta o parent rapidamente. Em repouso ele só consulta a
-// cada keep_alive (5 s), o que faria cada bloco levar até 5 s.
+// cada keep_alive (7 s, ver ZED_KEEP_ALIVE_MS), o que faria cada bloco levar até 7 s.
 #define OTA_POLL_RAPIDO_MS       100
 #define OTA_KEEPALIVE_MS         500
 
