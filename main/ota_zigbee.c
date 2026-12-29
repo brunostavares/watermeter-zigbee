@@ -14,6 +14,7 @@
 #include "ezbee/zcl/cluster/ota_upgrade.h"
 
 #include "ota_parser.h"
+#include "reset_motivo.h"
 #include "watermeter.h"
 
 static const char *TAG = "OTA";
@@ -176,7 +177,7 @@ static void ota_progresso(ezb_zcl_ota_upgrade_client_progress_message_t *msg)
     case EZB_ZCL_OTA_UPGRADE_PROGRESS_FINISH:
         // O total de litros já está na NVS (é gravado a cada volta)
         ESP_LOGW(TAG, "Concluído: reiniciando no firmware novo");
-        esp_restart();
+        reset_motivo_restart(RESET_OTA);
         break;
     case EZB_ZCL_OTA_UPGRADE_PROGRESS_ABORT:
         ESP_LOGW(TAG, "Download cancelado");
@@ -280,6 +281,7 @@ void ota_zigbee_tick(void)
 
     if (s_aguarda_confirmacao && agora_s() >= OTA_CONFIRMA_S) {
         ESP_LOGE(TAG, "Firmware novo não entrou na rede: voltando ao anterior");
+        reset_motivo_set(RESET_OTA_ROLLBACK);
         esp_ota_mark_app_invalid_rollback_and_reboot();
         // Só chega aqui se não houver firmware anterior válido: segue com o atual
         s_aguarda_confirmacao = false;

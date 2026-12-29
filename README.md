@@ -118,8 +118,11 @@ Each detected rotation adds **10 liters** to the accumulated volume.
 
 | Function | GPIO |
 |---|---:|
-| CNY70 LED | `GPIO4` |
+| CNY70 LED (active low) | `GPIO1` |
 | CNY70 analog output | `GPIO0` / ADC |
+| Battery voltage (1:2 divider) | `GPIO2` / ADC |
+| RF switch enable | `GPIO3` |
+| Antenna select (external) | `GPIO14` |
 
 The CNY70 is read through the ESP32-C6 ADC.
 
@@ -140,8 +143,8 @@ The current firmware is configured for:
 ### Sensor sampling
 
 ```text
-Sampling interval:     10 seconds
-LED stabilization:     20 ms
+Sampling interval:     10 seconds (5 seconds for 1 minute after any transition)
+LED stabilization:     500 µs
 ```
 
 ### ADC hysteresis
@@ -426,7 +429,7 @@ The current development environment uses:
 ```text
 ESP-IDF:       5.2.6
 Target:        ESP32-C6
-esp-zigbee-lib: >= 2.0.0
+esp-zigbee-lib: ~2.0.5
 ```
 
 ---
@@ -503,12 +506,23 @@ To publish a new version:
 4. Publish to `zigbee2mqtt/bridge/request/device/ota_update/update`:
 
 ```json
-{"id": "WaterMeter", "url": "ota/watermeter-00000002.zigbee", "default_maximum_data_size": 64, "image_block_response_delay": 50}
+{"id": "WaterMeter", "url": "ota/watermeter-00000002.zigbee", "default_maximum_data_size": 50, "image_block_response_delay": 100}
 ```
 
 During the download the device polls its parent quickly and does not sleep. The new image is checked
 (SHA-256) before it is activated. If it restarts before joining the network, or does not join within
 30 minutes, the bootloader goes back to the previous firmware.
+
+Zigbee2MQTT needs `external_extensions/watermeter_ota.mjs` (copy it to `zigbee2mqtt/data/external_extensions/`
+and set `IEEE` to your device's address, otherwise it does nothing).
+esp-zigbee-lib 2.0.5 stalls the download when block responses arrive out of order (fixed in 2.1.1); the
+extension drops duplicated requests and answers in order. Version 2 took about 32 minutes (493 KB).
+
+## 🩺 Last reset reason
+
+Manufacturer attribute `0xF001` (enum8, code `0x131B`) in the Metering cluster, exposed as `reset_reason`.
+Values 0-15 come from the chip (`esp_reset_reason_t`); 0x80 and above are restarts requested by the
+firmware (`main/reset_motivo.h`). Keep that file and the converter in sync.
 
 ## 🔁 Network recovery
 
@@ -602,11 +616,20 @@ watermeter/
 ├── external_converters/
 │   └── watermeter.mjs
 │
+├── external_extensions/
+│   └── watermeter_ota.mjs
+│
+├── tools/
+│   └── gera_ota.py
+│
 └── main/
     ├── CMakeLists.txt
     ├── Kconfig.projbuild
     ├── alarm_timer.h
     ├── idf_component.yml
+    ├── ota_parser.c / .h
+    ├── ota_zigbee.c / .h
+    ├── reset_motivo.c / .h
     ├── watermeter.c
     └── watermeter.h
 ```
