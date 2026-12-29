@@ -32,6 +32,11 @@ const RESET_MOTIVOS = {
     133: 'ota_desfeita',
 };
 
+// Tempo em light sleep, em centésimos de % (firmware: ATTR_SONO_ID e ATTR_SONO_PROFUNDO_ID)
+const ATTR_SONO = 0xF002;
+const ATTR_SONO_PROFUNDO = 0xF003;
+const SONO_SEM_DADOS = 0xFFFF;
+
 function parseU48(value) {
     if (Array.isArray(value)) {
         const low = Number(value[0]) >>> 0;
@@ -60,6 +65,12 @@ const fzLocal = {
             const motivo = msg.data[ATTR_RESET_MOTIVO] ?? msg.data[String(ATTR_RESET_MOTIVO)];
             if (motivo !== undefined) {
                 result.reset_reason = RESET_MOTIVOS[Number(motivo)] ?? 'desconhecido';
+            }
+            for (const [id, nome] of [[ATTR_SONO, 'sleep_time'], [ATTR_SONO_PROFUNDO, 'eco_sleep_time']]) {
+                const valor = msg.data[id] ?? msg.data[String(id)];
+                if (valor !== undefined && Number(valor) !== SONO_SEM_DADOS) {
+                    result[nome] = Number(valor) / 100; // %
+                }
             }
             return result;
         },
@@ -107,6 +118,12 @@ export default {
             .withDescription('Horas em operação'),
         presets.enum('reset_reason', access.STATE, Object.values(RESET_MOTIVOS))
             .withDescription('Motivo do último reset'),
+        presets.numeric('sleep_time', access.STATE)
+            .withUnit('%')
+            .withDescription('Tempo dormindo (light sleep)'),
+        presets.numeric('eco_sleep_time', access.STATE)
+            .withUnit('%')
+            .withDescription('Tempo dormindo com os periféricos desligados (modo econômico)'),
         presets.battery(),
         presets.battery_low(),
         presets.battery_voltage(),
@@ -163,6 +180,18 @@ export default {
             await endpoint.read('seMetering', [ATTR_RESET_MOTIVO], {manufacturerCode: WATERMETER_MANUF_CODE});
             } catch (e) {
             console.log('Motivo do reset não suportado ou falhou:', e.message);
+        }
+
+        try {
+            // Tempo em light sleep (uint16 do fabricante). Só existe a partir da versão 3.
+            await endpoint.configureReporting('seMetering', [ATTR_SONO, ATTR_SONO_PROFUNDO].map((ID) => ({
+                attribute: {ID, type: 0x21},
+                minimumReportInterval: 10,
+                maximumReportInterval: 21600, // 6 h
+                reportableChange: 9, // reporta a partir de 0,1%
+            })), {manufacturerCode: WATERMETER_MANUF_CODE});
+        } catch (e) {
+            console.log('Tempo de sono não suportado ou falhou:', e.message);
         }
 
         try {

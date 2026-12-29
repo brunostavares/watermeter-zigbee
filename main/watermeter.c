@@ -10,11 +10,6 @@
 #include "esp_sleep.h"
 #endif
 
-#if CONFIG_ESP_SLEEP_DEBUG
-#include "esp_private/esp_pmu.h"
-#include "esp_private/esp_sleep_internal.h"
-#endif
-
 #if SOC_RTCIO_INPUT_OUTPUT_SUPPORTED
 #include "driver/rtc_io.h"
 #endif
@@ -30,6 +25,7 @@
 #include "watermeter.h"
 #include "ota_zigbee.h"
 #include "reset_motivo.h"
+#include "sono.h"
 
 #include "driver/gpio.h"
 #include "freertos/FreeRTOS.h"
@@ -74,6 +70,12 @@
 //   ID 0xF001, tipo enum8 (0x30), manufacturer code 0x131B.
 #define ATTR_RESET_MOTIVO_ID        0xF001
 
+// Tempo em light sleep (sono.h), em centésimos de %. Atributos do fabricante no cluster Metering:
+//   uint16 (0x21), manufacturer code 0x131B. Medidos na janela entre dois envios (mínimo 15 min).
+#define ATTR_SONO_ID                0xF002  // total
+#define ATTR_SONO_PROFUNDO_ID       0xF003  // com os periféricos desligados
+#define SONO_JANELA_MIN_S           (15 * 60)
+
 // Limites do CNY70 (Histerese)
 #define ADC_TRUE_LIMIT          300
 #define ADC_FALSE_LIMIT         1000
@@ -98,7 +100,8 @@
 //  2. 2h15 sem ZCL Response, mesmo sem falhas          => rejoin (rede de segurança: sem
 //     consumo o device só fala a cada ~2 h)
 //  3. Rejoin não resolveu em 15 min                    => reinicia o ESP (rejoin limpo no boot)
-#define LINK_FALHA_INTERVALO_S  12              // falhas com até 12 s entre si = mesma sequência (poll a cada 5 s)
+#define LINK_FALHA_INTERVALO_S  16              // falhas com até 16 s entre si = mesma sequência (poll a cada 7 s:
+                                                // tolera um poll sem aviso; mude junto com ZED_KEEP_ALIVE_MS)
 #define LINK_FALHA_DURACAO_S    (5 * 60)
 #define INTERVALO_REJOIN_S      (2 * 3600 + 900)
 #define REJOIN_LIMITE_S         (15 * 60)
@@ -117,7 +120,7 @@
 #define RF_SWITCH_ENABLE_GPIO   GPIO_NUM_3
 #define RF_ANT_SELECT_GPIO      GPIO_NUM_14
 
-static adc_oneshot_unit_handle_t adc_handle;
+static adc_oneshot_unit_handle_t adc_handle = NULL; // só existe durante uma leitura (ver adc_abre)
 static adc_cali_handle_t adc_cali_battery = NULL; // NULL = sem calibração disponível
 
 // ============================================================ //
@@ -362,19 +365,49 @@ static void cny70_led_init(void)
     ESP_LOGI(TAG, "LED IR (GPIO1/D1) configurado.");
 }
 
-static void adc_init(void)
+// Libera o ADC. Enquanto a unidade existe, o driver do ESP-IDF 5.4 mantém ligados os domínios
+// TOP e MODEM durante o light sleep, o que anula o CONFIG_PM_POWER_DOWN_PERIPHERAL_IN_LIGHT_SLEEP
+// (datasheet do ESP32-C6: 180 uA em vez de 35 uA). Por isso ela é criada e apagada a cada leitura.
+static void adc_fecha(void)
+{
+    if (adc_handle != NULL) {
+        adc_oneshot_del_unit(adc_handle);
+        adc_handle = NULL;
+    }
+}
+
+// Cria a unidade do ADC e configura os canais. Sempre feche com adc_fecha() antes de dormir.
+// Usado só no boot e pela adc_task, nunca ao mesmo tempo: não precisa de lock.
+static esp_err_t adc_abre(void)
 {
     adc_oneshot_unit_init_cfg_t init_config = {
         .unit_id = ADC_UNIT_USED
     };
-    ESP_ERROR_CHECK(adc_oneshot_new_unit(&init_config, &adc_handle));
+    esp_err_t ret = adc_oneshot_new_unit(&init_config, &adc_handle);
+    if (ret != ESP_OK) {
+        adc_handle = NULL;
+        return ret;
+    }
 
     adc_oneshot_chan_cfg_t config = {
         .bitwidth = ADC_BITWIDTH_DEFAULT,
         .atten = ADC_ATTEN_DB_12
     };
-    ESP_ERROR_CHECK(adc_oneshot_config_channel(adc_handle, CNY70_ADC_CHANNEL, &config));
-    ESP_ERROR_CHECK(adc_oneshot_config_channel(adc_handle, BATTERY_ADC_CHANNEL, &config));
+    ret = adc_oneshot_config_channel(adc_handle, CNY70_ADC_CHANNEL, &config);
+    if (ret == ESP_OK) {
+        ret = adc_oneshot_config_channel(adc_handle, BATTERY_ADC_CHANNEL, &config);
+    }
+    if (ret != ESP_OK) {
+        adc_fecha();
+    }
+    return ret;
+}
+
+static void adc_init(void)
+{
+    // Confere a configuração uma vez no boot; as leituras abrem e fecham o ADC sozinhas
+    ESP_ERROR_CHECK(adc_abre());
+    adc_fecha();
     ESP_LOGI(TAG, "ADC configurado: GPIO0 (CNY70) + GPIO2 (bateria)");
 
     // Calibração (curve fitting, eFuse de fábrica) para converter a leitura da bateria em mV.
@@ -398,6 +431,11 @@ static bool read_battery(int *raw_avg, int *mv_battery)
 {
     int sum = 0, n = 0;
 
+    esp_err_t ret = adc_abre();
+    if (ret != ESP_OK) {
+        ESP_LOGE(TAG, "Falha ao abrir o ADC para a bateria: %s", esp_err_to_name(ret));
+        return false;
+    }
     for (int i = 0; i < BATTERY_ADC_SAMPLES; i++) {
         int raw = 0;
         if (adc_oneshot_read(adc_handle, BATTERY_ADC_CHANNEL, &raw) == ESP_OK) {
@@ -405,6 +443,7 @@ static bool read_battery(int *raw_avg, int *mv_battery)
             n++;
         }
     }
+    adc_fecha();
     if (n == 0) {
         ESP_LOGE(TAG, "Falha em todas as leituras do ADC da bateria");
         return false;
@@ -440,24 +479,20 @@ static void adc_task(void *pvParameters)
         esp_task_wdt_reset();
         int raw = 0;
 
-    #if CONFIG_ESP_SLEEP_DEBUG
-        esp_pm_dump_locks(stdout);
-    #endif /* CONFIG_ESP_SLEEP_DEBUG */
+        // 1. Abre o ADC antes de acender o LED, para o LED ficar aceso o mínimo possível
+        esp_err_t ret = adc_abre();
+        if (ret == ESP_OK) {
+            // 2. Liga o LED IR (GPIO1 LOW) e espera a emissão estabilizar
+            gpio_set_level(CNY70_LED_GPIO, 0);
+            esp_rom_delay_us(LED_ESTABILIZACAO_US);
 
-        // 1. Liga o LED IR (GPIO1 LOW)
-        gpio_set_level(CNY70_LED_GPIO, 0);
+            // 3. Efetua a leitura do ADC
+            ret = adc_oneshot_read(adc_handle, CNY70_ADC_CHANNEL, &raw);
 
-        //esp_pm_dump_locks(stdout);
-
-        // 2. Aguarda estabilizar a emissão (20ms)
-        esp_rom_delay_us(LED_ESTABILIZACAO_US);
-        //vTaskDelay(pdMS_TO_TICKS(LED_ESTABILIZACAO_MS));
-
-        // 3. Efetua a leitura do ADC
-        esp_err_t ret = adc_oneshot_read(adc_handle, CNY70_ADC_CHANNEL, &raw);
-
-        // 4. Desliga o LED IR imediatamente (GPIO1 HIGH)
-        gpio_set_level(CNY70_LED_GPIO, 1);
+            // 4. Desliga o LED IR imediatamente (GPIO1 HIGH) e libera o ADC para o light sleep
+            gpio_set_level(CNY70_LED_GPIO, 1);
+            adc_fecha();
+        }
 
         if (ret == ESP_OK) {
             adc_raw = raw;
@@ -544,6 +579,9 @@ static void report_zigbee_measurement(uint64_t current_volume)
     bool battery_ok = read_battery(&battery_raw, &battery_mv);
     ESP_LOGI(TAG, "Bateria: raw=%d | %d mV", battery_raw, battery_mv);
 
+    uint16_t sono_total = 0, sono_profundo = 0;
+    bool sono_ok = sono_mede(SONO_JANELA_MIN_S, &sono_total, &sono_profundo);
+
     esp_zigbee_lock_acquire(portMAX_DELAY);
 
     // CURRENT_SUMMATION_DELIVERED
@@ -597,6 +635,13 @@ static void report_zigbee_measurement(uint64_t current_volume)
         ESP_LOGI(TAG, "Bateria percent: %d", bat_percentage);
     }
 
+    if (sono_ok) {
+        ezb_zcl_set_attr_value(HA_ENDPOINT, EZB_ZCL_CLUSTER_ID_METERING, EZB_ZCL_CLUSTER_SERVER, ATTR_SONO_ID,
+                               WATERMETER_MANUF_CODE, &sono_total, false);
+        ezb_zcl_set_attr_value(HA_ENDPOINT, EZB_ZCL_CLUSTER_ID_METERING, EZB_ZCL_CLUSTER_SERVER,
+                               ATTR_SONO_PROFUNDO_ID, WATERMETER_MANUF_CODE, &sono_profundo, false);
+    }
+
     last_heartbeat_s = uptime_s(); // reinicia a contagem do heartbeat a cada envio
     esp_zigbee_lock_release();
     ESP_LOGI(TAG, "Reporte enviado ao Z2M");
@@ -632,6 +677,7 @@ static void zigbee_on_network_ready(void)
     rede_ok_neste_boot  = true;
     network_ok_feed();
     ota_zigbee_on_network_ready();
+    sono_reinicia(); // a busca pela rede não conta na medição
 
     // Publica o motivo do último reset. O atributo nasce em 0 (desconhecido) e só recebe o
     // valor aqui, com a rede pronta: a mudança dispara o report. Sem lock: contexto da stack.
@@ -982,6 +1028,17 @@ esp_err_t esp_zigbee_create_sleepy_metering_device(void)
         ESP_LOGE(TAG, "Falha ao adicionar o atributo do motivo do reset: 0x%04x", (unsigned)reset_ret);
     }
 
+    // TEMPO EM LIGHT SLEEP (atributos do fabricante, reportáveis)
+    const uint16_t sono_ids[] = {ATTR_SONO_ID, ATTR_SONO_PROFUNDO_ID};
+    for (int i = 0; i < 2; i++) {
+        uint16_t sono_init_val = SONO_SEM_DADOS;
+        if (ezb_zcl_cluster_desc_add_manuf_attr(metering_desc, sono_ids[i], EZB_ZCL_ATTR_TYPE_UINT16,
+                                                EZB_ZCL_ATTR_ACCESS_READ | EZB_ZCL_ATTR_ACCESS_REPORTING,
+                                                WATERMETER_MANUF_CODE, &sono_init_val) != EZB_ERR_NONE) {
+            ESP_LOGE(TAG, "Falha ao adicionar o atributo de sono 0x%04x", sono_ids[i]);
+        }
+    }
+
     // ---------- Endpoint ----------
     ezb_af_ep_config_t ep_config = {
         .ep_id              = HA_ENDPOINT,
@@ -1019,45 +1076,7 @@ esp_err_t esp_zigbee_setup_commissioning(void)
     return ESP_OK;
 }
 
-#if CONFIG_PM_LIGHT_SLEEP_CALLBACKS
-esp_err_t esp_pm_entry_light_sleep_cb(int64_t sleep_time_us, void *arg)
-{
-    ESP_EARLY_LOGI(TAG, "Enter Light Sleep");
-    return ESP_OK;
-}
-
-esp_err_t esp_pm_exit_light_sleep_cb(int64_t sleep_time_us, void *arg)
-{
-    ESP_EARLY_LOGI(TAG, "Exit Light Sleep");
-    return ESP_OK;
-}
-
-esp_pm_sleep_cbs_register_config_t s_sleep_cbs_config = {
-    .enter_cb          = esp_pm_entry_light_sleep_cb,
-    .exit_cb           = esp_pm_exit_light_sleep_cb,
-    .enter_cb_user_arg = NULL,
-    .exit_cb_user_arg  = NULL,
-    .enter_cb_prior    = 0,
-    .exit_cb_prior     = 0,
-};
-#endif /* CONFIG_PM_LIGHT_SLEEP_CALLBACKS */
-
 #ifdef CONFIG_PM_ENABLE
-
-#if CONFIG_ESP_SLEEP_DEBUG
-static esp_sleep_context_t s_sleep_ctx;
-static TimerHandle_t       s_sleep_debug_timer;
-
-static void sleep_debug_timer_cb(TimerHandle_t xTimer)
-{
-    assert(xTimer);
-
-    ESP_EARLY_LOGI(TAG, "sleep_flags 0x%08lx, trigger: 0x%08lx", s_sleep_ctx.sleep_flags, s_sleep_ctx.wakeup_triggers);
-    ESP_EARLY_LOGI(TAG, "PMU_SLEEP_PD_TOP: %s", (s_sleep_ctx.sleep_flags & PMU_SLEEP_PD_TOP) ? "True" : "False");
-    ESP_EARLY_LOGI(TAG, "PMU_SLEEP_PD_MODEM: %s", (s_sleep_ctx.sleep_flags & PMU_SLEEP_PD_MODEM) ? "True" : "False");
-    ESP_EARLY_LOGI(TAG, "Wakeup source: 0x%04x", esp_sleep_get_wakeup_causes());
-}
-#endif /* CONFIG_ESP_SLEEP_DEBUG */
 
 static esp_err_t esp_pm_light_sleep_config(void)
 {
@@ -1073,16 +1092,6 @@ static esp_err_t esp_pm_light_sleep_config(void)
     
 #endif /* CONFIG_FREERTOS_USE_TICKLESS_IDLE */
 
-#if CONFIG_ESP_SLEEP_DEBUG
-    esp_sleep_set_sleep_context(&s_sleep_ctx);
-    esp_log_level_set(TAG, ESP_LOG_DEBUG);
-    s_sleep_debug_timer = xTimerCreate("Sleep_xTimer", pdMS_TO_TICKS(20000), pdTRUE, NULL, sleep_debug_timer_cb);
-    xTimerStart(s_sleep_debug_timer, 0);
-#endif /* CONFIG_ESP_SLEEP_DEBUG */
-
-#if CONFIG_PM_LIGHT_SLEEP_CALLBACKS
-    rc == ESP_OK ? esp_pm_light_sleep_register_cbs(&s_sleep_cbs_config) : rc;
-#endif /* CONFIG_PM_LIGHT_SLEEP_CALLBACKS */
     return rc;
 }
 #endif /* CONFIG_PM_ENABLE */
@@ -1133,6 +1142,10 @@ void app_main(void)
     adc_init();
 
 #ifdef CONFIG_PM_ENABLE
+    // Só diagnóstico: se falhar, o atributo mostra 0% e o medidor segue funcionando
+    if (sono_init() != ESP_OK) {
+        ESP_LOGW(TAG, "Medição do tempo de sono indisponível");
+    }
     ESP_ERROR_CHECK(esp_pm_light_sleep_config());
 #endif
 

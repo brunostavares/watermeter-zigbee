@@ -26,16 +26,18 @@ static const char *TAG = "OTA";
 #define OTA_BLOCO_TIMEOUT_MS     10000
 
 // Durante o download o device consulta o parent rapidamente. Em repouso ele só consulta a
-// cada keep_alive (5 s), o que faria cada bloco levar até 5 s.
+// cada keep_alive (7 s, ver ZED_KEEP_ALIVE_MS), o que faria cada bloco levar até 7 s.
 #define OTA_POLL_RAPIDO_MS       100
 #define OTA_KEEPALIVE_MS         500
 
 #define OTA_PARADO_S             (5 * 60)   // sem blocos por 5 min => desiste
 #define OTA_CONFIRMA_S           (30 * 60)  // firmware novo sem rede por 30 min => volta ao anterior
+#define OTA_ESTAVEL_S            (10 * 60)  // na rede por 10 min sem reiniciar => confirma o firmware novo
 
 static volatile bool          s_ativo = false;
 static volatile uint32_t      s_ultimo_bloco_s = 0;
 static volatile bool          s_aguarda_confirmacao = false;
+static volatile uint32_t      s_rede_ok_s = 0; // quando o firmware novo entrou na rede (0 = ainda não)
 static const esp_partition_t *s_particao = NULL;
 static esp_ota_handle_t       s_handle = 0;
 static bool                   s_handle_aberto = false;
@@ -238,7 +240,7 @@ void ota_zigbee_setup(uint8_t ep_id)
 {
     ESP_LOGI(TAG, "Firmware 0x%08lx", (unsigned long)WATERMETER_FW_VERSION);
 
-    // Primeiro boot depois de um OTA: o firmware só é confirmado quando entrar na rede.
+    // Primeiro boot depois de um OTA: o firmware só é confirmado depois de 10 min na rede.
     // Se reiniciar antes disso, o bootloader volta sozinho ao anterior.
     esp_ota_img_states_t estado;
     if (esp_ota_get_state_partition(esp_ota_get_running_partition(), &estado) == ESP_OK &&
@@ -262,9 +264,11 @@ bool ota_zigbee_active(void)
 
 void ota_zigbee_on_network_ready(void)
 {
-    if (s_aguarda_confirmacao && esp_ota_mark_app_valid_cancel_rollback() == ESP_OK) {
-        s_aguarda_confirmacao = false;
-        ESP_LOGI(TAG, "Firmware novo confirmado");
+    // Entrar na rede não basta: a confirmação sai em ota_zigbee_tick, depois de OTA_ESTAVEL_S.
+    // Assim, um firmware que trava ao dormir reinicia antes disso e o bootloader o desfaz.
+    if (s_aguarda_confirmacao && s_rede_ok_s == 0) {
+        uint32_t agora = agora_s();
+        s_rede_ok_s = agora ? agora : 1;
     }
 }
 
@@ -279,7 +283,12 @@ void ota_zigbee_tick(void)
         esp_zigbee_lock_release();
     }
 
-    if (s_aguarda_confirmacao && agora_s() >= OTA_CONFIRMA_S) {
+    if (s_aguarda_confirmacao && s_rede_ok_s != 0) {
+        if ((agora_s() - s_rede_ok_s) >= OTA_ESTAVEL_S && esp_ota_mark_app_valid_cancel_rollback() == ESP_OK) {
+            s_aguarda_confirmacao = false;
+            ESP_LOGI(TAG, "Firmware novo confirmado");
+        }
+    } else if (s_aguarda_confirmacao && agora_s() >= OTA_CONFIRMA_S) {
         ESP_LOGE(TAG, "Firmware novo não entrou na rede: voltando ao anterior");
         reset_motivo_set(RESET_OTA_ROLLBACK);
         esp_ota_mark_app_invalid_rollback_and_reboot();
